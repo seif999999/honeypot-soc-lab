@@ -1,0 +1,8 @@
+{
+  "markdown-pdf.styles": ["docs/pdf.css"],
+  "markdown-pdf.format": "A4",
+  "markdown-pdf.margin.top": "2cm",
+  "markdown-pdf.margin.bottom": "2cm",
+  "markdown-pdf.margin.left": "2cm",
+  "markdown-pdf.margin.right": "2cm"
+}
