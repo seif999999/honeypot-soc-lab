@@ -41,7 +41,9 @@ def fired_rules(name: str, events: list[dict]) -> list[str | None]:
 def main() -> int:
     name = f"wazuh-rule-test-{uuid.uuid4().hex[:8]}"
     # Only the analysis engine and its database are needed, not the full stack.
-    started = docker("run", "-d", "--rm", "--name", name, "--entrypoint", "sleep", IMAGE, "600")
+    # The file limit matches Wazuh's own docker-compose.yml; some hosts default lower.
+    started = docker("run", "-d", "--rm", "--name", name, "--ulimit", "nofile=655360:655360",
+                     "--entrypoint", "sleep", IMAGE, "600")
     if started.returncode:
         print(started.stderr, file=sys.stderr)
         return 1
