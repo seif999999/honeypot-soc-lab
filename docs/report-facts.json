@@ -1,0 +1,108 @@
+{
+  "log": {
+    "events": 698309,
+    "sessions": 95579,
+    "unique_ips": 2685,
+    "first_event": "2026-05-13T16:21:11.307127Z",
+    "last_event": "2026-05-26T14:13:24.052301Z",
+    "login_attempts": 93987,
+    "logins_accepted": 69604,
+    "logins_failed": 24383,
+    "unique_usernames": 2125,
+    "unique_passwords": 28529,
+    "root_attempts": 69833,
+    "commands": 70697,
+    "sessions_with_commands": 60826,
+    "uploads": 659,
+    "download_events": 6368,
+    "downloads_with_url": 10
+  },
+  "events_by_day": {
+    "2026-05-13": 855,
+    "2026-05-14": 9245,
+    "2026-05-15": 9341,
+    "2026-05-16": 20158,
+    "2026-05-17": 10277,
+    "2026-05-18": 14003,
+    "2026-05-19": 17370,
+    "2026-05-20": 15236,
+    "2026-05-21": 33667,
+    "2026-05-22": 34857,
+    "2026-05-23": 42921,
+    "2026-05-24": 29031,
+    "2026-05-25": 429301,
+    "2026-05-26": 32047
+  },
+  "spike": {
+    "day_events": 429301,
+    "two_ip_events": 399556,
+    "two_ip_share_of_day": "93.1%",
+    "two_ip_share_of_log": "57.2%",
+    "sessions": 49948,
+    "distinct_passwords": 21386,
+    "first_seen": "2026-05-25T06:35:38.384280Z",
+    "last_seen": "2026-05-25T16:09:07.034311Z",
+    "peak_hour": "2026-05-25T12",
+    "peak_hour_events": 47246
+  },
+  "campaigns": {
+    "mdrfckr": {
+      "sessions": 18541,
+      "ips": 1354,
+      "events": 147725,
+      "share": "21.2%"
+    },
+    "go-bruteforce": {
+      "sessions": 51951,
+      "ips": 4,
+      "events": 415558,
+      "share": "59.5%"
+    },
+    "bendi-komari": {
+      "sessions": 2274,
+      "ips": 34,
+      "events": 16986,
+      "share": "2.4%"
+    },
+    "redtail": {
+      "sessions": 60,
+      "ips": 2,
+      "events": 840,
+      "share": "0.1%"
+    },
+    "10gbins-dropper": {
+      "sessions": 1,
+      "ips": 1,
+      "events": 19,
+      "share": "0.0%"
+    },
+    "unclassified": {
+      "sessions": 22752,
+      "ips": 2093,
+      "events": 117181,
+      "share": "16.8%"
+    }
+  },
+  "mdrfckr": {
+    "key_injections": 6273,
+    "key_ips": 1342,
+    "injections_by_client": {
+      "SSH-2.0-libssh_0.9.6": 5815,
+      "SSH-2.0-libssh_0.11.1": 274,
+      "SSH-2.0-libssh_0.12.0": 184
+    },
+    "sessions_with_only_two_commands": 6173,
+    "password_changes": 100,
+    "check_ips": 1304,
+    "check_ips_that_planted_key": 1296,
+    "median_seconds_to_check": 2.2
+  },
+  "worm": {
+    "runs": 290,
+    "run_ips": 24,
+    "runs_that_installed_komari": 290
+  },
+  "redtail": {
+    "first_seen": "2026-05-13T16:26:54.933952Z"
+  }
+}

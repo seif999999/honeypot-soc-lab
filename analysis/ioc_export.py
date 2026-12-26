@@ -1,452 +1,198 @@
 #!/usr/bin/env python3
 """
-IOC export pipeline for Cowrie SSH honeypot logs.
+Export indicators of compromise (IOCs) from a Cowrie log to CSV.
 
-Extracts attacker IPs, malicious download URLs, and file hashes from
-Cowrie command fields, enriches the top 100 IPs via AbuseIPDB, and writes
-two CSV files suitable for threat intelligence sharing or SIEM ingestion.
+Writes to ``docs/``:
+
+    ioc-ips.csv      every source IP, with its AbuseIPDB result if it was looked up
+    ioc-urls.csv     URLs attackers downloaded from or passed to curl/wget
+    ioc-hashes.csv   SHA-256 of every file Cowrie captured, and how it arrived
+    ioc-export.csv   one row per IP that belongs to a campaign or touched a URL/file
+
+AbuseIPDB lookups are optional (``ABUSEIPDB_API_KEY``). Without a key, results
+already stored in ``ioc-ips.csv`` are kept, so a re-run never loses them.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import json
+import os
 import re
-import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable
 
-import httpx
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-DEFAULT_LOG_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "honeypot"
-    / "sample-logs"
-    / "all-cowrie-logs.json"
-)
-OUTPUT_IPS_CSV = Path(__file__).resolve().parent.parent / "docs" / "ioc-ips.csv"
-OUTPUT_URLS_CSV = Path(__file__).resolve().parent.parent / "docs" / "ioc-urls.csv"
+from campaigns import UNCLASSIFIED, build_sessions, classify
+from parse_logs import DOCS, add_input_argument, read_cowrie_logs, run_cli
 
 ABUSEIPDB_URL = "https://api.abuseipdb.com/api/v2/check"
-TOP_IP_ENRICHMENT_LIMIT = 100
-API_DELAY_SECONDS = 0.5
-MALICIOUS_SCORE_THRESHOLD = 50
+LOOKUP_LIMIT = 100
+MALICIOUS_SCORE = 50
+URL_PATTERN = re.compile(r"https?://[^\s\"'<>|;&)]+", re.IGNORECASE)
+FETCH_PATTERN = re.compile(r"\b(wget|curl)\b", re.IGNORECASE)
 
-# wget/curl download targets
-URL_PATTERN = re.compile(r"https?://[^\s\"'<>|;&]+", re.IGNORECASE)
-WGET_CURL_PATTERN = re.compile(r"\b(wget|curl)\b", re.IGNORECASE)
-
-# MD5 (32), SHA-1 (40), SHA-256 (64) hex digests in command strings
-HASH_PATTERN = re.compile(
-    r"\b([a-fA-F0-9]{32}|[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\b",
-)
-
-IP_CSV_COLUMNS = [
-    "ip",
-    "event_count",
-    "country",
-    "isp",
-    "abuseipdb_score",
-    "total_reports",
-    "is_malicious",
-]
-URL_CSV_COLUMNS = ["url", "times_seen", "associated_ips"]
+ENRICHMENT = ["country", "isp", "abuseipdb_score", "total_reports"]
+KNOWN_FILES = {
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855": "empty file, not malware",
+    "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b": "single newline, not malware",
+}
 
 
-def resolve_log_path(path: Path) -> Path:
-    """
-    Resolve a Cowrie log path that may be a file or a wrapper directory.
-
-    Args:
-        path: User-supplied path to the log file or containing directory.
-
-    Returns:
-        Resolved path to the actual newline-delimited JSON log file.
-
-    Raises:
-        FileNotFoundError: If no readable log file can be located.
-    """
-    if path.is_file():
-        return path
-    if path.is_dir():
-        nested = path / path.name
-        if nested.is_file():
-            return nested
-        json_files = sorted(path.glob("*.json"))
-        if len(json_files) == 1:
-            return json_files[0]
-    raise FileNotFoundError(f"Log file not found: {path}")
+def extract_urls(command: str) -> list[str]:
+    """Return the HTTP(S) URLs in a command that uses wget or curl."""
+    return URL_PATTERN.findall(command) if FETCH_PATTERN.search(command) else []
 
 
-def iter_cowrie_events(log_path: Path) -> Iterator[dict[str, Any]]:
-    """
-    Yield parsed Cowrie events from a newline-delimited JSON log file.
+class Indicators:
+    """Indicators collected in one pass over the log."""
 
-    Malformed lines are skipped silently.
+    def __init__(self, events: Iterable[dict[str, Any]]) -> None:
+        self.ip_events: Counter[str] = Counter()
+        self.url_seen: Counter[str] = Counter()
+        self.url_ips: dict[str, set[str]] = defaultdict(set)
+        self.hash_seen: Counter[str] = Counter()
+        self.hash_ips: dict[str, set[str]] = defaultdict(set)
+        self.hash_names: dict[str, set[str]] = defaultdict(set)
+        self.hash_how: dict[str, set[str]] = defaultdict(set)
+        self.campaigns: dict[str, set[str]] = defaultdict(set)
 
-    Args:
-        log_path: Path to the Cowrie JSON log file.
+        for session in build_sessions(self._scan(events)).values():
+            name = classify(session)
+            if name != UNCLASSIFIED:
+                self.campaigns[session.src_ip].add(name)
 
-    Yields:
-        Parsed event dictionaries.
-    """
-    with log_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
-
-def get_command_text(event: dict[str, Any]) -> str:
-    """
-    Extract shell command text from a Cowrie event.
-
-    Args:
-        event: Parsed Cowrie event dictionary.
-
-    Returns:
-        Command string, or empty string if not a command event.
-    """
-    if event.get("eventid") != "cowrie.command.input":
-        return ""
-    return str(event.get("input") or event.get("message") or "")
-
-
-def extract_urls_from_command(command: str) -> list[str]:
-    """
-    Extract HTTP(S) URLs from wget/curl command strings.
-
-    Args:
-        command: Shell command text.
-
-    Returns:
-        List of URL strings found in the command.
-    """
-    if not WGET_CURL_PATTERN.search(command):
-        return []
-    return URL_PATTERN.findall(command)
-
-
-def extract_hashes_from_command(command: str) -> list[str]:
-    """
-    Extract MD5, SHA-1, or SHA-256 hex digests from a command string.
-
-    Args:
-        command: Shell command text.
-
-    Returns:
-        List of hash strings (lowercase-normalized).
-    """
-    return [match.lower() for match in HASH_PATTERN.findall(command)]
-
-
-def extract_iocs(
-    log_path: Path,
-) -> tuple[Counter[str], dict[str, int], dict[str, set[str]], set[str]]:
-    """
-    Stream the log file and collect IP, URL, and hash indicators.
-
-    Args:
-        log_path: Path to the Cowrie JSON log file.
-
-    Returns:
-        Tuple of:
-            - ``ip_event_counts``: events per attacker IP
-            - ``url_stats``: URL → occurrence count
-            - ``url_ips``: URL → set of associated source IPs
-            - ``file_hashes``: unique MD5/SHA digests found in command fields
-    """
-    ip_event_counts: Counter[str] = Counter()
-    url_stats: Counter[str] = Counter()
-    url_ips: dict[str, set[str]] = defaultdict(set)
-    file_hashes: set[str] = set()
-
-    for event in iter_cowrie_events(log_path):
-        ip = str(event.get("src_ip") or "")
-        if ip:
-            ip_event_counts[ip] += 1
-
-        command = get_command_text(event)
-        if not command:
-            continue
-
-        for url in extract_urls_from_command(command):
-            url_stats[url] += 1
+    def _scan(self, events: Iterable[dict[str, Any]]) -> Iterable[dict[str, Any]]:
+        for event in events:
+            ip = str(event.get("src_ip") or "")
             if ip:
-                url_ips[url].add(ip)
+                self.ip_events[ip] += 1
+            kind = event.get("eventid")
+            if kind == "cowrie.command.input":
+                for url in extract_urls(str(event.get("input") or "")):
+                    self._add_url(url, ip)
+            elif kind == "cowrie.session.file_download":
+                url = event.get("url")
+                if url:
+                    self._add_url(url, ip)
+                self._add_hash(event, ip, url or event.get("destfile"),
+                               "download" if url else "shell redirect")
+            elif kind == "cowrie.session.file_upload":
+                self._add_hash(event, ip, event.get("filename"), "upload")
+            yield event
 
-        for digest in extract_hashes_from_command(command):
-            file_hashes.add(digest)
+    def _add_url(self, url: str, ip: str) -> None:
+        self.url_seen[url] += 1
+        self.url_ips[url].add(ip)
 
-    return ip_event_counts, dict(url_stats), dict(url_ips), file_hashes
+    def _add_hash(self, event: dict[str, Any], ip: str, name: Any, how: str) -> None:
+        digest = event.get("shasum")
+        if digest:
+            self.hash_seen[digest] += 1
+            self.hash_ips[digest].add(ip)
+            self.hash_names[digest].add(str(name or ""))
+            self.hash_how[digest].add(how)
 
 
-def lookup_abuseipdb(
-    client: httpx.Client,
-    ip: str,
-    api_key: str,
-) -> dict[str, str]:
-    """
-    Query AbuseIPDB for reputation data on a single IP address.
-
-    API failures are handled gracefully; missing fields are filled with ``N/A``.
-
-    Args:
-        client: Shared httpx client.
-        ip: IPv4 or IPv6 address string.
-        api_key: AbuseIPDB API key.
-
-    Returns:
-        Dictionary with ``country``, ``isp``, ``abuseipdb_score``, and
-        ``total_reports`` keys.
-    """
-    na_result = {
-        "country": "N/A",
-        "isp": "N/A",
-        "abuseipdb_score": "N/A",
-        "total_reports": "N/A",
-    }
-
-    if not api_key:
-        return na_result
-
-    try:
-        response = client.get(
-            ABUSEIPDB_URL,
-            headers={"Key": api_key, "Accept": "application/json"},
-            params={"ipAddress": ip, "maxAgeInDays": 90},
-            timeout=10.0,
-        )
-        response.raise_for_status()
-        data = response.json().get("data", {})
+def load_enrichment(path: Path) -> dict[str, dict[str, str]]:
+    """Read AbuseIPDB results saved by an earlier run."""
+    if not path.is_file():
+        return {}
+    with path.open(encoding="utf-8", newline="") as handle:
         return {
-            "country": str(data.get("countryCode") or "N/A"),
-            "isp": str(data.get("isp") or "N/A"),
-            "abuseipdb_score": str(data.get("abuseConfidenceScore", "N/A")),
-            "total_reports": str(data.get("totalReports", "N/A")),
+            row["ip"]: {key: row[key] for key in ENRICHMENT}
+            for row in csv.DictReader(handle)
+            if row["abuseipdb_score"] not in ("", "N/A")
         }
-    except (httpx.HTTPError, json.JSONDecodeError, KeyError):
-        return na_result
 
 
-def enrich_top_ips(
-    top_ips: list[str],
-    api_key: str,
-) -> dict[str, dict[str, str]]:
-    """
-    Enrich the top-N IPs with AbuseIPDB reputation metadata.
+def lookup_abuseipdb(ips: list[str], api_key: str) -> dict[str, dict[str, str]]:
+    """Look up each IP on AbuseIPDB; failed lookups are left out."""
+    import httpx  # only needed for this optional step
 
-    Args:
-        top_ips: IP addresses to enrich, in priority order.
-        api_key: AbuseIPDB API key.
-
-    Returns:
-        Mapping of IP → enrichment field dictionary.
-    """
-    enrichment: dict[str, dict[str, str]] = {}
-
-    with httpx.Client() as client:
-        for idx, ip in enumerate(top_ips, start=1):
-            enrichment[ip] = lookup_abuseipdb(client, ip, api_key)
-            if idx % 25 == 0:
-                print(f"Enriched {idx}/{len(top_ips)} IPs via AbuseIPDB...")
-            time.sleep(API_DELAY_SECONDS)
-
-    return enrichment
-
-
-def is_malicious(score_str: str) -> bool:
-    """
-    Determine whether an AbuseIPDB score qualifies as malicious.
-
-    Args:
-        score_str: Score string from AbuseIPDB (or ``N/A``).
-
-    Returns:
-        ``True`` if score is >= ``MALICIOUS_SCORE_THRESHOLD``, else ``False``.
-    """
-    try:
-        return int(score_str) >= MALICIOUS_SCORE_THRESHOLD
-    except (ValueError, TypeError):
-        return False
-
-
-def build_ip_rows(
-    ip_event_counts: Counter[str],
-    enrichment: dict[str, dict[str, str]],
-) -> list[dict[str, str | bool]]:
-    """
-    Build CSV row dictionaries for all unique attacker IPs.
-
-    Top-N IPs receive AbuseIPDB enrichment; all others get ``N/A`` fields.
-
-    Args:
-        ip_event_counts: Events per attacker IP.
-        enrichment: AbuseIPDB data for enriched IPs.
-
-    Returns:
-        List of row dictionaries sorted by event count descending.
-    """
-    na_fields = {
-        "country": "N/A",
-        "isp": "N/A",
-        "abuseipdb_score": "N/A",
-        "total_reports": "N/A",
-    }
-
-    rows: list[dict[str, str | bool]] = []
-    for ip, count in ip_event_counts.most_common():
-        meta = enrichment.get(ip, na_fields)
-        score = str(meta["abuseipdb_score"])
-        rows.append(
-            {
-                "ip": ip,
-                "event_count": str(count),
-                "country": str(meta["country"]),
-                "isp": str(meta["isp"]),
-                "abuseipdb_score": score,
-                "total_reports": str(meta["total_reports"]),
-                "is_malicious": is_malicious(score),
+    results: dict[str, dict[str, str]] = {}
+    with httpx.Client(timeout=10, headers={"Key": api_key, "Accept": "application/json"}) as client:
+        for ip in ips:
+            try:
+                response = client.get(ABUSEIPDB_URL, params={"ipAddress": ip, "maxAgeInDays": 90})
+                response.raise_for_status()
+                data = response.json()["data"]
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                print(f"Lookup failed for {ip}: {type(exc).__name__}")
+                continue
+            results[ip] = {
+                "country": str(data.get("countryCode") or ""),
+                "isp": str(data.get("isp") or ""),
+                "abuseipdb_score": str(data.get("abuseConfidenceScore", "")),
+                "total_reports": str(data.get("totalReports", "")),
             }
-        )
-    return rows
+            time.sleep(0.5)
+    return results
 
 
-def build_url_rows(
-    url_stats: dict[str, int],
-    url_ips: dict[str, set[str]],
-) -> list[dict[str, str]]:
-    """
-    Build CSV row dictionaries for all extracted malicious URLs.
-
-    Args:
-        url_stats: URL → occurrence count mapping.
-        url_ips: URL → associated source IP set mapping.
-
-    Returns:
-        List of row dictionaries sorted by ``times_seen`` descending.
-    """
-    rows: list[dict[str, str]] = []
-    for url, count in sorted(url_stats.items(), key=lambda item: item[1], reverse=True):
-        ips = sorted(url_ips.get(url, set()))
-        rows.append(
-            {
-                "url": url,
-                "times_seen": str(count),
-                "associated_ips": ";".join(ips),
-            }
-        )
-    return rows
+def malicious_label(score: str) -> str:
+    """Return True/False for a known score, or blank if the IP was never checked."""
+    return str(int(score) >= MALICIOUS_SCORE) if score.isdigit() else ""
 
 
-def write_csv(
-    rows: list[dict[str, Any]],
-    output_path: Path,
-    fieldnames: list[str],
-) -> None:
-    """
-    Write rows to a CSV file with the given column schema.
-
-    Args:
-        rows: Row dictionaries to write.
-        output_path: Destination CSV path.
-        fieldnames: Ordered list of column names.
-    """
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
+def write_csv(path: Path, header: list[str], rows: list[list[Any]]) -> None:
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
         writer.writerows(rows)
+    print(f"{path.name}: {len(rows):,} rows")
 
 
-def parse_args() -> argparse.Namespace:
-    """Parse command-line arguments."""
-    parser = argparse.ArgumentParser(
-        description="Export Cowrie honeypot IOCs to CSV with AbuseIPDB enrichment.",
-    )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        default=DEFAULT_LOG_PATH,
-        help="Path to Cowrie JSON log file (default: sample logs)",
-    )
-    parser.add_argument(
-        "--key",
-        "-k",
-        type=str,
-        default="",
-        help="AbuseIPDB API key for enriching top 100 IPs",
-    )
-    return parser.parse_args()
+def export(found: Indicators, enrichment: dict[str, dict[str, str]], out: Path) -> None:
+    """Write the four CSV files."""
+    blank = dict.fromkeys(ENRICHMENT, "")
+    by_ip_urls: dict[str, set[str]] = defaultdict(set)
+    by_ip_hashes: dict[str, set[str]] = defaultdict(set)
+    for url, ips in found.url_ips.items():
+        for ip in ips:
+            by_ip_urls[ip].add(url)
+    for digest, ips in found.hash_ips.items():
+        for ip in ips:
+            by_ip_hashes[ip].add(digest)
+
+    ip_rows, combined = [], []
+    for ip, count in found.ip_events.most_common():
+        info = enrichment.get(ip, blank)
+        ip_rows.append([ip, count, *(info[key] for key in ENRICHMENT),
+                        malicious_label(info["abuseipdb_score"])])
+        if found.campaigns.get(ip) or by_ip_urls.get(ip) or by_ip_hashes.get(ip):
+            combined.append([ip, count, ";".join(sorted(found.campaigns.get(ip, ()))),
+                             info["abuseipdb_score"], ";".join(sorted(by_ip_urls.get(ip, ()))),
+                             ";".join(sorted(by_ip_hashes.get(ip, ())))])
+
+    write_csv(out / "ioc-ips.csv", ["ip", "event_count", *ENRICHMENT, "is_malicious"], ip_rows)
+    write_csv(out / "ioc-urls.csv", ["url", "times_seen", "associated_ips"],
+              [[url, n, ";".join(sorted(found.url_ips[url]))] for url, n in found.url_seen.most_common()])
+    write_csv(out / "ioc-hashes.csv", ["sha256", "times_seen", "unique_ips", "arrived_by", "names", "note"],
+              [[digest, n, len(found.hash_ips[digest]), ";".join(sorted(found.hash_how[digest])),
+                ";".join(sorted(found.hash_names[digest])), KNOWN_FILES.get(digest, "")]
+               for digest, n in found.hash_seen.most_common()])
+    write_csv(out / "ioc-export.csv",
+              ["ip", "event_count", "campaigns", "abuseipdb_score", "urls", "file_sha256"], combined)
 
 
 def main() -> int:
-    """
-    Entry point: extract IOCs, enrich top IPs, and write CSV exports.
+    parser = argparse.ArgumentParser(description="Export IOCs from a Cowrie log to CSV.")
+    add_input_argument(parser)
+    parser.add_argument("--output-dir", "-o", type=Path, default=DOCS)
+    args = parser.parse_args()
 
-    Returns:
-        Exit code ``0`` on success, ``1`` on error.
-    """
-    args = parse_args()
-
-    try:
-        log_path = resolve_log_path(args.input)
-    except FileNotFoundError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    api_key = args.key.strip()
-    if not api_key:
-        print(
-            "Warning: no AbuseIPDB API key provided (--key). "
-            "Enrichment fields will be set to N/A.",
-            file=sys.stderr,
-        )
-
-    try:
-        print(f"Reading log file: {log_path}")
-        ip_event_counts, url_stats, url_ips, file_hashes = extract_iocs(log_path)
-
-        top_ips = [ip for ip, _ in ip_event_counts.most_common(TOP_IP_ENRICHMENT_LIMIT)]
-        print(f"Enriching top {len(top_ips)} IPs via AbuseIPDB...")
-        enrichment = enrich_top_ips(top_ips, api_key)
-
-        ip_rows = build_ip_rows(ip_event_counts, enrichment)
-        url_rows = build_url_rows(url_stats, url_ips)
-
-        write_csv(ip_rows, OUTPUT_IPS_CSV, IP_CSV_COLUMNS)
-        write_csv(url_rows, OUTPUT_URLS_CSV, URL_CSV_COLUMNS)
-
-        malicious_count = sum(1 for row in ip_rows if row["is_malicious"])
-
-        print(f"\nIP export saved  : {OUTPUT_IPS_CSV} ({len(ip_rows):,} rows)")
-        print(f"URL export saved : {OUTPUT_URLS_CSV} ({len(url_rows):,} rows)")
-        print(f"\n--- IOC Export Summary ---")
-        print(f"Total IPs exported      : {len(ip_rows):,}")
-        print(f"Flagged malicious (>={MALICIOUS_SCORE_THRESHOLD}): {malicious_count:,}")
-        print(f"Unique URLs found       : {len(url_rows):,}")
-        print(f"Unique file hashes      : {len(file_hashes):,}")
-        return 0
-
-    except OSError as exc:
-        print(f"Error reading log file: {exc}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(f"Unexpected error: {exc}", file=sys.stderr)
-        return 1
+    found = Indicators(read_cowrie_logs(args.input))
+    enrichment = load_enrichment(DOCS / "ioc-ips.csv")
+    api_key = os.environ.get("ABUSEIPDB_API_KEY", "").strip()
+    if api_key:
+        top = [ip for ip, _ in found.ip_events.most_common(LOOKUP_LIMIT)]
+        enrichment.update(lookup_abuseipdb(top, api_key))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    export(found, enrichment, args.output_dir)
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)

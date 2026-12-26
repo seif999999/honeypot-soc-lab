@@ -1,42 +1,49 @@
 #!/usr/bin/env python3
 """
-Cowrie JSON log parser for honeypot-soc-lab.
+Shared Cowrie log reader, plus a quick summary of any log file.
 
-Reads newline-delimited JSON logs produced by the Cowrie honeypot,
-extracts structured events, and prints a high-level summary suitable
-for SOC triage and threat reporting.
+Every other script in this folder reads logs through :func:`read_cowrie_logs`,
+which streams one event at a time, so a 360 MB log does not need to fit in memory.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import sys
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DOCS = REPO_ROOT / "docs"
+SAMPLE_LOG = REPO_ROOT / "honeypot" / "sample-logs" / "sample-100-events.json"
+
+
+def resolve_log_path(path: Path) -> Path:
+    """Return the log file for ``path``, which may be a folder holding one log."""
+    if path.is_file():
+        return path
+    if path.is_dir():
+        found = sorted(path.glob("*.json")) + sorted(path.glob("*.json.gz"))
+        files = [item for item in found if item.is_file()]
+        if len(files) == 1:
+            return files[0]
+        raise FileNotFoundError(f"Expected exactly one log in {path}, found {len(files)}")
+    raise FileNotFoundError(f"Log file not found: {path}")
 
 
 def read_cowrie_logs(log_path: Path) -> Iterator[dict[str, Any]]:
     """
-    Yield parsed JSON objects from a Cowrie log file.
+    Yield events from a Cowrie JSON log (one object per line, ``.gz`` accepted).
 
-    Cowrie writes one JSON object per line to ``cowrie.json``. Malformed
-    lines are skipped with a warning on stderr.
-
-    Args:
-        log_path: Path to the Cowrie JSON log file.
-
-    Yields:
-        Parsed event dictionaries.
-
-    Raises:
-        FileNotFoundError: If ``log_path`` does not exist.
+    Invalid lines are skipped with a warning on stderr.
     """
-    if not log_path.is_file():
-        raise FileNotFoundError(f"Log file not found: {log_path}")
-
-    with log_path.open(encoding="utf-8") as handle:
+    log_path = resolve_log_path(Path(log_path))
+    opener = gzip.open if log_path.suffix == ".gz" else open
+    with opener(log_path, "rt", encoding="utf-8") as handle:
         for line_no, line in enumerate(handle, start=1):
             line = line.strip()
             if not line:
@@ -44,124 +51,78 @@ def read_cowrie_logs(log_path: Path) -> Iterator[dict[str, Any]]:
             try:
                 yield json.loads(line)
             except json.JSONDecodeError as exc:
-                print(
-                    f"Warning: skipping invalid JSON at line {line_no}: {exc}",
-                    file=sys.stderr,
-                )
+                print(f"Warning: skipping invalid JSON at line {line_no}: {exc}", file=sys.stderr)
 
 
-def extract_events(events: Iterator[dict[str, Any]]) -> list[dict[str, Any]]:
-    """
-    Materialize events into a list for repeated analysis passes.
-
-    For very large logs, consider streaming-only workflows instead of
-    calling this function.
-
-    Args:
-        events: Iterator of Cowrie event dictionaries.
-
-    Returns:
-        List of all events.
-    """
-    return list(events)
+def parse_timestamp(raw: Any) -> datetime | None:
+    """Parse a Cowrie timestamp to an aware UTC datetime, or None if invalid."""
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
-def summarize_events(events: list[dict[str, Any]]) -> dict[str, Any]:
-    """
-    Build aggregate statistics from Cowrie events.
-
-    Args:
-        events: List of parsed Cowrie event dictionaries.
-
-    Returns:
-        Summary dictionary with counts by event type, unique IPs, and
-        time range (if timestamps are present).
-    """
-    event_ids: Counter[str] = Counter()
-    source_ips: set[str] = set()
-    timestamps: list[str] = []
-
-    for event in events:
-        event_id = event.get("eventid", "unknown")
-        event_ids[event_id] += 1
-
-        src_ip = event.get("src_ip") or event.get("peerIP")
-        if src_ip:
-            source_ips.add(str(src_ip))
-
-        ts = event.get("timestamp")
-        if ts:
-            timestamps.append(str(ts))
-
-    summary: dict[str, Any] = {
-        "total_events": len(events),
-        "unique_source_ips": len(source_ips),
-        "events_by_type": dict(event_ids.most_common()),
-        "top_event_types": event_ids.most_common(10),
-    }
-
-    if timestamps:
-        summary["first_seen"] = min(timestamps)
-        summary["last_seen"] = max(timestamps)
-
-    return summary
-
-
-def print_summary(summary: dict[str, Any]) -> None:
-    """
-    Print a human-readable summary to stdout.
-
-    Args:
-        summary: Output from :func:`summarize_events`.
-    """
-    print("=" * 60)
-    print("Cowrie Log Summary — honeypot-soc-lab")
-    print("=" * 60)
-    print(f"Total events:        {summary['total_events']}")
-    print(f"Unique source IPs:   {summary['unique_source_ips']}")
-
-    if "first_seen" in summary:
-        print(f"First seen:          {summary['first_seen']}")
-        print(f"Last seen:           {summary['last_seen']}")
-
-    print("\nEvents by type:")
-    for event_id, count in summary.get("top_event_types", []):
-        print(f"  {event_id:<40} {count:>8}")
-    print("=" * 60)
-
-
-def parse_args() -> argparse.Namespace:
-    """Parse command-line arguments."""
-    parser = argparse.ArgumentParser(
-        description="Parse Cowrie JSON logs and print a summary.",
-    )
+def add_input_argument(parser: argparse.ArgumentParser) -> None:
+    """Add the ``--input`` option used by every script."""
     parser.add_argument(
         "--input",
         "-i",
         type=Path,
-        required=True,
-        help="Path to cowrie.json (or exported log file)",
+        default=SAMPLE_LOG,
+        help="Cowrie JSON log, .json.gz, or a folder holding one (default: bundled sample)",
     )
-    return parser.parse_args()
+
+
+def run_cli(main) -> None:
+    """Run ``main`` with UTF-8 output and short error messages for file problems."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def summarize_events(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Count events by type, unique source IPs and the time range."""
+    event_ids: Counter[str] = Counter()
+    source_ips: set[str] = set()
+    first = last = None
+
+    for event in events:
+        event_ids[event.get("eventid", "unknown")] += 1
+        if event.get("src_ip"):
+            source_ips.add(str(event["src_ip"]))
+        ts = event.get("timestamp")
+        if ts:
+            first = ts if first is None else min(first, ts)
+            last = ts if last is None else max(last, ts)
+
+    return {
+        "total_events": sum(event_ids.values()),
+        "unique_source_ips": len(source_ips),
+        "events_by_type": dict(event_ids.most_common()),
+        "first_seen": first,
+        "last_seen": last,
+    }
 
 
 def main() -> int:
-    """
-    Entry point: read logs, summarize, and print results.
+    parser = argparse.ArgumentParser(description="Summarise a Cowrie JSON log.")
+    add_input_argument(parser)
+    summary = summarize_events(read_cowrie_logs(parser.parse_args().input))
 
-    Returns:
-        Exit code (0 on success, non-zero on error).
-    """
-    args = parse_args()
-    try:
-        events = extract_events(read_cowrie_logs(args.input))
-        summary = summarize_events(events)
-        print_summary(summary)
-    except FileNotFoundError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+    print(f"Total events:      {summary['total_events']:,}")
+    print(f"Unique source IPs: {summary['unique_source_ips']:,}")
+    print(f"First event:       {summary['first_seen']}")
+    print(f"Last event:        {summary['last_seen']}")
+    print("\nEvents by type:")
+    for event_id, count in summary["events_by_type"].items():
+        print(f"  {event_id:<40} {count:>9,}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)

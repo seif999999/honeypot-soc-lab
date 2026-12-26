@@ -1,702 +1,196 @@
-# Cowrie SSH Honeypot Setup Guide
+# Honeypot setup
 
-Complete deployment guide for the honeypot-soc-lab Cowrie sensor on Oracle Cloud Infrastructure (OCI). This document reflects the **production configuration** used in this project and is written so a security engineer can reproduce the environment from scratch.
+How to build the Cowrie honeypot used in this project on an Oracle Cloud server.
 
----
+The Cowrie, agent and auto-start steps were tested in December 2026 on Ubuntu 22.04 with Cowrie 2.9.19 and Wazuh 4.9.0. The Oracle Cloud steps were not re-run.
 
-## Overview
+> **This server will be attacked within minutes.** Keep nothing valuable on it, reuse no keys or passwords, and give it no access to your other systems.
 
-This honeypot exposes **TCP port 22** on the public internet. Traffic hitting port 22 is transparently redirected to **Cowrie** listening on **port 2222**, which emulates a vulnerable SSH server. Legitimate administration uses **real SSH on port 22222**.
+## How the ports work
 
-| Component | Value |
-|-----------|-------|
-| Cloud provider | Oracle Cloud **Always Free** tier (no cost) |
-| Region | **Germany Central (Frankfurt)** |
-| Instance shape | `VM.Standard.E2.1.Micro` — 1 OCPU, 1 GB RAM |
-| OS | Ubuntu **22.04** LTS |
-| Honeypot software | [Cowrie](https://github.com/cowrie/cowrie) |
-| Install path | `/home/cowrie/cowrie/` |
-| Log file | `/home/cowrie/cowrie/var/log/cowrie/cowrie.json` |
-| Decoy hostname | `webserver01` |
-| Command capture | `interact_enabled = true` |
-| Log shipping | Filebeat → Wazuh at `100.104.212.88:5044` (Tailscale) |
+| Port | What answers | Open to |
+|---|---|---|
+| 22 | Cowrie (redirected to 2222) | Everyone |
+| 2222 | Cowrie itself | Redirected traffic |
+| 22222 | Your real admin SSH, key only | Your own IP |
 
-### Port layout
+## 1. Create the server
 
-| Port | Purpose | Exposed to internet |
-|------|---------|---------------------|
-| **22** | Public SSH (iptables → Cowrie **2222**) | Yes |
-| **2222** | Cowrie backend listener | Yes (Oracle security list) |
-| **22222** | Real Ubuntu SSH (`sshd`) for admin | Yes (restrict by IP if possible) |
+In the Oracle Cloud console, create an instance:
 
-```
-Internet ──► :22 ──[iptables NAT]──► Cowrie :2222
-Admin    ──► :22222 ──────────────► OpenSSH (ubuntu user)
-Filebeat ──► Tailscale ───────────► Wazuh 100.104.212.88:5044
-```
+- **Image:** Ubuntu 22.04
+- **Shape:** `VM.Standard.E2.1.Micro` (Always Free)
+- **SSH key:** upload your public key
 
-> **Warning:** This VPS is intentionally exposed to hostile traffic. Do not store credentials, private keys, or production data on this host. Use a dedicated OCI compartment and SSH keys only.
+In its security list, allow incoming TCP **22** from `0.0.0.0/0`, and **22222** from your own IP only.
 
----
-
-## Prerequisites
-
-### Accounts and tools
-
-- [Oracle Cloud Free Tier](https://www.oracle.com/cloud/free/) account with Always Free capacity available
-- SSH client on Windows (OpenSSH built into Windows 10/11, or PuTTY)
-- OCI SSH key pair (`.key` or `.pem`) generated during instance creation
-- Tailscale account (same tailnet as the Wazuh SIEM host)
-- Wazuh manager listening on **5044** at Tailscale IP `100.104.212.88` (configured separately — see [siem/setup.md](../siem/setup.md))
-
-### Local files to prepare
-
-| Item | Notes |
-|------|-------|
-| OCI private key | e.g. `C:\Users\<you>\.ssh\oci-honeypot.key` |
-| VPS public IP | From OCI instance details (changes if instance is recreated) |
-| Tailscale auth key | One-time key from Tailscale admin console (optional; interactive login also works) |
-
-### Knowledge checklist
-
-- Basic Linux shell, `sudo`, and `systemctl`
-- OCI Networking: VCN, subnet, security list / NSG
-- Understanding that **port 22 on the internet will be attacked within minutes**
-
----
-
-## Oracle Cloud VM Setup
-
-### 1. Create a compute instance
-
-1. Sign in to the [OCI Console](https://cloud.oracle.com/).
-2. Navigate to **Compute → Instances → Create instance**.
-3. Configure:
-
-| Setting | Value |
-|---------|-------|
-| Name | `cowrie-honeypot` (or your naming standard) |
-| Compartment | Dedicated lab compartment (recommended) |
-| Region | **Germany Central (Frankfurt)** |
-| Image | **Canonical Ubuntu 22.04** |
-| Shape | **Virtual machine → Always Free-eligible → `VM.Standard.E2.1.Micro`** (1 OCPU, 1 GB RAM) |
-| Networking | Create new VCN or use existing; assign public IPv4 |
-| SSH keys | Upload your public key (generates access for user `ubuntu`) |
-
-4. Click **Create**. Wait until the instance state is **Running**.
-5. Note the **Public IP address** — referred to below as `VPS_IP`.
-
-### 2. Configure the security list (ingress)
-
-Open the VCN **Security List** attached to the instance subnet (or configure an NSG on the instance).
-
-Add **Ingress** rules:
-
-| Source CIDR | Protocol | Dest port | Description |
-|-------------|----------|-----------|-------------|
-| `0.0.0.0/0` | TCP | **22** | Honeypot (redirected to Cowrie) |
-| `0.0.0.0/0` | TCP | **2222** | Cowrie direct (debugging; optional hardening) |
-| `0.0.0.0/0` | TCP | **22222** | Admin SSH |
-
-> **Warning:** Opening `22222` to `0.0.0.0/0` allows global SSH brute force against your real shell. Prefer restricting `22222` to your home/office IP in the security list, or access admin SSH only over Tailscale after Tailscale is installed.
-
-### 3. Verify initial connectivity
-
-Before changing SSH ports, confirm access on the default port **22**:
+Connect:
 
 ```powershell
-ssh -i "C:\path\to\your-key.key" ubuntu@VPS_IP
+ssh -i C:\path\to\your-key.key ubuntu@VPS_IP
 ```
 
-If this fails, fix OCI security list, instance public IP, and key permissions before continuing.
+## 2. Move your own SSH to port 22222
 
----
+Oracle's Ubuntu images come with their own firewall rules, so open the ports there too. **Do not use UFW:** Oracle warns that it can stop the server from booting.
 
-## Connecting via SSH from Windows
+```bash
+sudo apt-get update
+sudo apt-get install -y iptables-persistent
+sudo iptables -I INPUT 1 -p tcp -m multiport --dports 22222,2222 -j ACCEPT
+echo "Port 22222" | sudo tee /etc/ssh/sshd_config.d/10-admin-port.conf
+sudo sshd -t && sudo systemctl restart ssh
+```
 
-After server preparation moves SSH to port **22222**, use this command for all admin sessions:
+**Keep this window open** and test the new port in a second one:
 
 ```powershell
-ssh -i "C:\path\to\your-key.key" ubuntu@VPS_IP -p 22222
+ssh -i C:\path\to\your-key.key -p 22222 ubuntu@VPS_IP
 ```
 
-Replace:
+Continue only when that works.
 
-- `C:\path\to\your-key.key` — path to your OCI private key
-- `VPS_IP` — instance public IP from OCI console
-
-### Key permissions (if SSH complains)
-
-In PowerShell, restrict ACLs on the private key file so only your user can read it. OpenSSH on Windows will refuse overly permissive keys.
-
-### Optional: SSH config entry
-
-Create or edit `%USERPROFILE%\.ssh\config`:
-
-```
-Host honeypot-vps
-    HostName VPS_IP
-    User ubuntu
-    Port 22222
-    IdentityFile C:\path\to\your-key.key
-```
-
-Connect with:
-
-```powershell
-ssh honeypot-vps
-```
-
-> **Warning:** Never use port **22** for admin after iptables redirect is active — port 22 reaches Cowrie, not your real shell.
-
----
-
-## Server Preparation
-
-Connect as `ubuntu` on port 22 (first boot) or port **22222** (after SSH reconfiguration).
-
-### 1. Update the system
+## 3. Install Cowrie
 
 ```bash
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y git python3 python3-venv python3-dev \
-    build-essential libssl-dev libffi-dev \
-    iptables-persistent netfilter-persistent \
-    curl ca-certificates gnupg
-```
-
-When `iptables-persistent` prompts to save current rules, you may accept defaults; rules are configured in a later section.
-
-### 2. Move real SSH to port 22222
-
-Edit the SSH daemon configuration:
-
-```bash
-sudo sed -i 's/^#Port 22/Port 22222/' /etc/ssh/sshd_config
-sudo sed -i 's/^Port 22/Port 22222/' /etc/ssh/sshd_config
-grep -q '^Port 22222' /etc/ssh/sshd_config || echo 'Port 22222' | sudo tee -a /etc/ssh/sshd_config
-```
-
-Validate and restart:
-
-```bash
-sudo sshd -t && sudo systemctl restart sshd
-```
-
-**Before closing your session**, open a **second terminal** and verify admin SSH on the new port:
-
-```powershell
-ssh -i "C:\path\to\your-key.key" ubuntu@VPS_IP -p 22222
-```
-
-> **Warning:** If you cannot connect on `22222`, do not proceed with iptables redirect until SSH is fixed. Locking yourself out requires OCI serial console or instance recovery.
-
-### 3. Create the dedicated Cowrie user
-
-```bash
+sudo apt-get install -y git python3 python3-venv python3-dev build-essential libssl-dev libffi-dev
 sudo adduser --disabled-password --gecos "" cowrie
-sudo usermod -aG sudo cowrie   # optional; omit for stricter isolation
-```
-
-### 4. Set timezone and hostname (optional)
-
-```bash
-sudo timedatectl set-timezone Europe/Berlin
-sudo hostnamectl set-hostname cowrie-honeypot
-```
-
----
-
-## Cowrie Installation
-
-All Cowrie commands run as the `cowrie` user unless noted.
-
-### 1. Switch to the cowrie user
-
-```bash
 sudo su - cowrie
 ```
 
-### 2. Clone Cowrie
+As the `cowrie` user:
 
 ```bash
-cd ~
 git clone https://github.com/cowrie/cowrie.git
 cd cowrie
-```
-
-Pin a stable release (recommended for reproducibility):
-
-```bash
-git tag -l
-git checkout tags/v2.5.0   # example — use latest stable tag from `git tag -l`
-```
-
-### 3. Create virtual environment and install dependencies
-
-```bash
-cd ~/cowrie
+git checkout v2.9.19
 python3 -m venv cowrie-env
-source cowrie-env/bin/activate
+. cowrie-env/bin/activate
 pip install --upgrade pip
-pip install -r requirements.txt
-```
+pip install -e .
 
-### 4. Initial Cowrie configuration file
-
-```bash
-cp etc/cowrie.cfg.dist etc/cowrie.cfg
-```
-
-Remain logged in as `cowrie` for the configuration section below.
-
----
-
-## Cowrie Configuration
-
-Edit `/home/cowrie/cowrie/etc/cowrie.cfg` as the `cowrie` user:
-
-```bash
-nano ~/cowrie/etc/cowrie.cfg
-```
-
-### Required settings
-
-**Hostname** — present as a plausible production server:
-
-```ini
+cat > etc/cowrie.cfg <<'EOF'
 [honeypot]
 hostname = webserver01
-```
 
-**SSH listener** — Cowrie binds to port **2222** (iptables sends public port 22 here):
-
-```ini
 [ssh]
 listen_endpoints = tcp:2222:interface=0.0.0.0
-```
+EOF
 
-**JSON logging** — default in modern Cowrie; confirm log path:
-
-```ini
-[output_jsonlog]
-logfile = var/log/cowrie/cowrie.json
-```
-
-**Post-login command capture** — records attacker input after simulated login:
-
-```ini
-[shell]
-interact_enabled = true
-```
-
-### Optional hardening and realism
-
-```ini
-[honeypot]
-log_path = var/log/cowrie
-download_path = var/lib/cowrie/downloads
-contents_path = honeyfs/etc/issue.net
-```
-
-Create log directories if missing:
-
-```bash
-mkdir -p ~/cowrie/var/log/cowrie
-mkdir -p ~/cowrie/var/lib/cowrie/downloads
-```
-
-### Verify configuration syntax
-
-```bash
-source ~/cowrie/cowrie-env/bin/activate
-cd ~/cowrie
 cowrie start
-cowrie status
-```
-
-Check listening port:
-
-```bash
-ss -tlnp | grep 2222
-```
-
-Stop for now if you are still configuring iptables:
-
-```bash
-cowrie stop
-```
-
-Exit back to `ubuntu` when finished:
-
-```bash
 exit
 ```
 
----
+Newer Cowrie releases exist. This version is pinned because it is the one tested here.
 
-## Port Redirection
+`cowrie.cfg` only needs the settings you change. Command recording and the JSON log are on by default. Do not give the `cowrie` user `sudo` rights.
 
-Public traffic to **port 22** must reach Cowrie on **port 2222** using `iptables` NAT. Run as `root` (`ubuntu` with `sudo`).
-
-### 1. Add PREROUTING redirect rule
+## 4. Send port 22 to Cowrie
 
 ```bash
 sudo iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-port 2222
-```
-
-### 2. Verify rules
-
-```bash
-sudo iptables -t nat -L PREROUTING -n -v
-```
-
-Expected: a rule redirecting `tcp dpt:22` to port `2222`.
-
-### 3. Persist rules across reboot
-
-```bash
 sudo netfilter-persistent save
-# or:
-sudo sh -c 'iptables-save > /etc/iptables/rules.v4'
 ```
 
-Ensure the service is enabled:
+From now on, port 22 is the honeypot. Always use 22222 for yourself.
+
+## 5. Start Cowrie after a reboot
 
 ```bash
-sudo systemctl enable netfilter-persistent
+sudo crontab -u cowrie -e
 ```
 
-> **Warning:** If Cowrie is not running when traffic hits port 22, connections will fail or hang. Ensure auto-start (crontab) is configured before advertising the honeypot.
-
-### 4. Test honeypot path (from external machine)
-
-```powershell
-ssh ubuntu@VPS_IP -p 22
-```
-
-You should see Cowrie’s SSH banner (not your real server). Use Ctrl+C to disconnect; do not log in with production credentials.
-
----
-
-## Firewall Configuration
-
-### Oracle Cloud (primary perimeter)
-
-Ingress is controlled by the **OCI security list** (see [Oracle Cloud VM Setup](#oracle-cloud-vm-setup)). Confirm TCP **22**, **2222**, and **22222** are open.
-
-### Optional: UFW on the instance
-
-If enabling UFW, allow admin and honeypot ports **before** enabling:
-
-```bash
-sudo ufw allow 22222/tcp comment 'Admin SSH'
-sudo ufw allow 22/tcp comment 'Honeypot redirect'
-sudo ufw allow 2222/tcp comment 'Cowrie backend'
-sudo ufw enable
-sudo ufw status verbose
-```
-
-> **Warning:** Enabling UFW without allowing `22222` will lock you out of admin SSH.
-
----
-
-## Auto-start Setup
-
-Cowrie is configured to start automatically after reboot using a **crontab** entry for the `cowrie` user (as deployed in this lab).
-
-### 1. Edit crontab
-
-```bash
-sudo su - cowrie
-crontab -e
-```
-
-Add:
+Add this line:
 
 ```cron
-@reboot sleep 30 && cd /home/cowrie/cowrie && source cowrie-env/bin/activate && cowrie start >> /home/cowrie/cowrie/var/log/cowrie/cowrie-startup.log 2>&1
+@reboot cd /home/cowrie/cowrie && . cowrie-env/bin/activate && cowrie start >> var/log/cowrie/startup.log 2>&1
 ```
 
-The `sleep 30` delay allows networking and iptables persistence to settle before Cowrie binds to port 2222.
+Use `.` and not `source`: cron runs `sh`, which has no `source` command.
 
-### 2. Verify after reboot (maintenance window)
+## 6. Check that it works
+
+From your own computer, log in to the honeypot with any password except `123456`, which Cowrie rejects by default, and run a command:
+
+```powershell
+ssh -p 22 root@VPS_IP
+```
+
+Then look at the log on the server:
 
 ```bash
-sudo reboot
+sudo tail -n 5 /home/cowrie/cowrie/var/log/cowrie/cowrie.json
 ```
 
-After the instance returns, connect on port **22222** and check:
+You should see your login and your command. Reboot once and check again.
 
-```bash
-sudo su - cowrie -c 'cd /home/cowrie/cowrie && source cowrie-env/bin/activate && cowrie status'
-ss -tlnp | grep 2222
-tail -f /home/cowrie/cowrie/var/log/cowrie/cowrie.json
-```
+## 7. Send logs to Wazuh (optional)
 
----
+Set up Wazuh first: [siem/setup.md](../siem/setup.md). Cowrie must already have created `cowrie.json`, so finish step 6 before this.
 
-## Tailscale Setup
-
-Tailscale provides an encrypted tunnel between the VPS and the local Wazuh SIEM without exposing the manager to the public internet.
-
-### 1. Install Tailscale (as root/ubuntu)
+Join the private network:
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
 sudo tailscale up
 ```
 
-Follow the authentication URL printed in the terminal. Sign in with the **same tailnet** as the Wazuh host (`100.104.212.88`).
-
-### 2. Verify connectivity
+Install the Wazuh agent, using the Tailscale IP of the Wazuh machine:
 
 ```bash
-tailscale status
-tailscale ip -4
+curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | sudo gpg --dearmor -o /usr/share/keyrings/wazuh.gpg
+echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" | sudo tee /etc/apt/sources.list.d/wazuh.list
+sudo apt-get update
+sudo WAZUH_MANAGER="SIEM_TAILSCALE_IP" apt-get install -y wazuh-agent=4.9.0-1
+sudo apt-mark hold wazuh-agent
 ```
 
-From the VPS, test reachability to the Wazuh Tailscale IP:
+The agent must not be newer than the manager, which is why the version is fixed.
+
+Add this to `/var/ossec/etc/ossec.conf`, just before a closing `</ossec_config>` tag:
+
+```xml
+<localfile>
+  <log_format>json</log_format>
+  <location>/home/cowrie/cowrie/var/log/cowrie/cowrie.json</location>
+</localfile>
+```
+
+Start it:
 
 ```bash
-ping -c 3 100.104.212.88
-nc -zv 100.104.212.88 5044
+sudo systemctl daemon-reload
+sudo systemctl enable --now wazuh-agent
+sudo grep -E "Connected to the server|cowrie" /var/ossec/logs/ossec.log
 ```
 
-> **Warning:** If port 5044 is unreachable, Filebeat will buffer or drop logs. Confirm Wazuh/Logstash is listening on the manager **before** starting Filebeat on analysis day.
+## Copy the logs for analysis
 
-### 3. Optional: Tailscale-only admin SSH
-
-For stronger security, restrict OCI ingress on port `22222` to Tailscale CGNAT range or disable public `22222` after confirming `tailscale ssh` works.
-
----
-
-## Filebeat Setup
-
-Filebeat ships Cowrie JSON logs to the Wazuh stack over Tailscale.
-
-| Setting | Value |
-|---------|-------|
-| Log input | `/home/cowrie/cowrie/var/log/cowrie/cowrie.json` |
-| Output | `100.104.212.88:5044` |
-| Transport | Tailscale (private) |
-| Service | **enabled**, intentionally **not started** until analysis day |
-
-### 1. Install Filebeat
+**Cowrie starts a new file every day.** `cowrie.json` holds only today, and older days are named `cowrie.json.YYYY-MM-DD`. Always collect them all:
 
 ```bash
-curl -fsSL https://artifacts.elastic.co/GPG-KEY-elasticsearch | sudo gpg --dearmor -o /usr/share/keyrings/elastic.gpg
-echo "deb [signed-by=/usr/share/keyrings/elastic.gpg] https://artifacts.elastic.co/packages/8.x/apt stable main" | sudo tee /etc/apt/sources.list.d/elastic-8.x.list
-sudo apt update
-sudo apt install -y filebeat
+sudo sh -c 'cat /home/cowrie/cowrie/var/log/cowrie/cowrie.json*' | gzip > ~/cowrie-all.json.gz
 ```
 
-Use the Elastic major version matching your Wazuh/Logstash stack if different from 8.x.
-
-### 2. Configure Filebeat
-
-Back up the default config:
-
-```bash
-sudo cp /etc/filebeat/filebeat.yml /etc/filebeat/filebeat.yml.bak
-sudo nano /etc/filebeat/filebeat.yml
-```
-
-Example configuration aligned with this deployment:
-
-```yaml
-filebeat.inputs:
-  - type: log
-    enabled: true
-    paths:
-      - /home/cowrie/cowrie/var/log/cowrie/cowrie.json
-    json.keys_under_root: true
-    json.add_error_key: true
-    fields:
-      data_source: cowrie
-      sensor: webserver01
-    fields_under_root: false
-
-output.logstash:
-  hosts: ["100.104.212.88:5044"]
-
-logging.level: info
-logging.to_files: true
-logging.files:
-  path: /var/log/filebeat
-  name: filebeat
-  keepfiles: 7
-```
-
-### 3. Permissions
-
-Grant Filebeat read access to Cowrie logs:
-
-```bash
-sudo usermod -aG cowrie filebeat
-sudo chmod 640 /home/cowrie/cowrie/var/log/cowrie/cowrie.json
-sudo systemctl restart filebeat   # only after intentional go-live
-```
-
-Ensure the log file is readable on rotation (adjust logrotate if used).
-
-### 4. Enable but do not start (analysis day)
-
-As deployed in this lab, Filebeat is **enabled** at boot but **stopped** until log collection begins:
-
-```bash
-sudo systemctl enable filebeat
-sudo systemctl stop filebeat
-sudo systemctl is-enabled filebeat   # should print: enabled
-sudo systemctl is-active filebeat    # should print: inactive
-```
-
-**On analysis day**, start shipping:
-
-```bash
-sudo systemctl start filebeat
-sudo systemctl status filebeat
-```
-
-> **Warning:** Starting Filebeat before Wazuh port 5044 is ready will generate errors and possible log gaps. Confirm the receiver is up first.
-
----
-
-## Verification
-
-Complete this checklist before treating the sensor as production-ready.
-
-### Honeypot and logging
-
-| # | Check | Command / expected result |
-|---|-------|----------------------------|
-| 1 | Cowrie running | `sudo su - cowrie -c 'cd ~/cowrie && source cowrie-env/bin/activate && cowrie status'` → running |
-| 2 | Cowrie listening | `ss -tlnp \| grep 2222` → cowrie/python |
-| 3 | Port 22 reaches Cowrie | `ssh -p 22 VPS_IP` from external host → Cowrie banner |
-| 4 | Admin SSH on 22222 | `ssh -p 22222 -i key ubuntu@VPS_IP` → Ubuntu shell |
-| 5 | JSON logs growing | `tail -f /home/cowrie/cowrie/var/log/cowrie/cowrie.json` → events after test SSH |
-| 6 | interact_enabled | Successful login events followed by `cowrie.command.input` |
-
-### Network persistence
-
-| # | Check | Command |
-|---|-------|---------|
-| 7 | iptables rule present | `sudo iptables -t nat -L PREROUTING -n -v` |
-| 8 | Rules survive reboot | Reboot → repeat checks 1–4 |
-
-### Tailscale and Filebeat (analysis day)
-
-| # | Check | Command |
-|---|-------|---------|
-| 9 | Tailscale connected | `tailscale status` |
-| 10 | Wazuh port open | `nc -zv 100.104.212.88 5044` |
-| 11 | Filebeat ships logs | `sudo systemctl start filebeat` → events in Wazuh Dashboard |
-
-### Generate a test event
-
-From any external machine:
+On your computer, from the repository folder:
 
 ```powershell
-ssh -o StrictHostKeyChecking=no -p 22 root@VPS_IP
+scp -i C:\path\to\your-key.key -P 22222 ubuntu@VPS_IP:cowrie-all.json.gz honeypot\sample-logs\
+python analysis\campaigns.py -i honeypot\sample-logs\cowrie-all.json.gz
 ```
 
-Enter a fake password when prompted. On the VPS:
+Git ignores raw logs in that folder, because they contain real IP addresses.
 
-```bash
-grep cowrie.login.failed /home/cowrie/cowrie/var/log/cowrie/cowrie.json | tail -1
-```
+## Problems
 
----
-
-## Log Format and Example
-
-Cowrie writes **newline-delimited JSON** (one JSON object per line) to:
-
-```
-/home/cowrie/cowrie/var/log/cowrie/cowrie.json
-```
-
-### Common `eventid` values
-
-| eventid | Description |
-|---------|-------------|
-| `cowrie.session.connect` | Inbound TCP/SSH connection |
-| `cowrie.client.version` | SSH client version string |
-| `cowrie.login.failed` | Failed authentication |
-| `cowrie.login.success` | Successful honeypot login |
-| `cowrie.command.input` | Command typed post-login (`interact_enabled`) |
-| `cowrie.session.closed` | Session ended |
-| `cowrie.session.file_download` | Malware or tool download attempt |
-
-### Example log lines
-
-**Connection:**
-
-```json
-{"eventid": "cowrie.session.connect", "src_ip": "203.0.113.42", "src_port": 49152, "dst_ip": "10.0.0.5", "dst_port": 22, "session": "a1b2c3d4e5f6", "protocol": "ssh", "timestamp": "2026-05-16T14:22:01Z"}
-```
-
-**Failed login:**
-
-```json
-{"eventid": "cowrie.login.failed", "username": "root", "password": "123456", "src_ip": "203.0.113.42", "session": "a1b2c3d4e5f6", "timestamp": "2026-05-16T14:22:05Z"}
-```
-
-**Command input (requires `interact_enabled = true`):**
-
-```json
-{"eventid": "cowrie.command.input", "input": "uname -a", "src_ip": "203.0.113.42", "session": "a1b2c3d4e5f6", "timestamp": "2026-05-16T14:23:10Z"}
-```
-
-### Offline analysis
-
-Copy sanitized logs into the repository for Python analysis (do not commit live attacker data without review):
-
-```bash
-# On VPS
-cp /home/cowrie/cowrie/var/log/cowrie/cowrie.json ~/cowrie-export.json
-
-# On Windows (SCP example)
-scp -i "C:\path\to\your-key.key" -P 22222 ubuntu@VPS_IP:~/cowrie-export.json .\honeypot\sample-logs\
-```
-
-Run analysis scripts from the repo root:
-
-```bash
-cd analysis
-python parse_logs.py -i ../honeypot/sample-logs/cowrie.json
-python credential_analysis.py -i ../honeypot/sample-logs/cowrie.json
-python command_tracker.py -i ../honeypot/sample-logs/cowrie.json
-```
-
----
-
-## Troubleshooting
-
-| Symptom | Likely cause | Fix |
-|---------|--------------|-----|
-| Cannot SSH on 22 to admin | iptables redirect active | Use port **22222** |
-| Port 22 connection refused | Cowrie not running | `cowrie start` as `cowrie` user (venv activated) |
-| Empty `cowrie.json` | Wrong path or permissions | Check `cowrie.cfg` `[output_jsonlog]` |
-| No commands logged | `interact_enabled` false | Set `interact_enabled = true`, restart Cowrie |
-| Filebeat errors | Wazuh/5044 down or ACL | `nc -zv 100.104.212.88 5044`, start receiver |
-| Lost after reboot | Crontab or iptables not saved | Re-check `@reboot` crontab and `netfilter-persistent` |
-
----
-
-## Related Documentation
-
-- [Architecture](../docs/architecture.md) — full pipeline to Wazuh
-- [Runbook](../docs/runbook.md) — operational procedures
-- [SIEM setup](../siem/setup.md) — Wazuh receiver configuration
-- [Threat report template](../docs/threat-report-template.md)
-
----
+| Problem | Try |
+|---|---|
+| Cannot reach your own shell | Use port 22222; port 22 is the honeypot |
+| Port 22 refuses connections | `sudo ss -tlnp \| grep 2222`. If empty, start Cowrie |
+| Port 22 times out | Check the security list and `sudo iptables -L INPUT -n --line-numbers` |
+| Cowrie does not start after a reboot | Read `var/log/cowrie/startup.log` |
+| No events in Wazuh | See [siem/setup.md](../siem/setup.md#problems) |
 
 ## References
 
-- [Cowrie documentation](https://docs.cowrie.org/)
-- [Cowrie GitHub repository](https://github.com/cowrie/cowrie)
-- [Oracle Cloud Free Tier](https://www.oracle.com/cloud/free/)
-- [Tailscale install guide](https://tailscale.com/download/linux)
-- [Filebeat documentation](https://www.elastic.co/guide/en/beats/filebeat/current/index.html)
+[Cowrie documentation](https://docs.cowrie.org/) · [Oracle known issues (UFW)](https://docs.oracle.com/en-us/iaas/Content/Compute/known-issues.htm) · [Wazuh agent on Linux](https://documentation.wazuh.com/4.9/installation-guide/wazuh-agent/wazuh-agent-package-linux.html)

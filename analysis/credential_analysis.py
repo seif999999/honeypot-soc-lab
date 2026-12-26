@@ -14,10 +14,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-try:
-    from parse_logs import read_cowrie_logs
-except ImportError:
-    read_cowrie_logs = None  # type: ignore[misc, assignment]
+from parse_logs import add_input_argument, read_cowrie_logs, run_cli
 
 
 # Cowrie event IDs associated with authentication attempts
@@ -38,9 +35,6 @@ def extract_credentials(log_path: Path) -> tuple[list[str], list[str], Counter[t
         Tuple of (usernames list, passwords list, (username, password) pair counter).
         Lists contain one entry per attempt for frequency analysis.
     """
-    if read_cowrie_logs is None:
-        raise RuntimeError("parse_logs module required; run from analysis/ directory")
-
     usernames: list[str] = []
     passwords: list[str] = []
     pairs: Counter[tuple[str, str]] = Counter()
@@ -148,13 +142,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Analyze top usernames and passwords from Cowrie logs.",
     )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        required=True,
-        help="Path to cowrie.json",
-    )
+    add_input_argument(parser)
     parser.add_argument(
         "--top",
         type=int,
@@ -183,4 +171,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)

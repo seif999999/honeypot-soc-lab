@@ -1,258 +1,81 @@
-# 🛡️ Honeypot + SOC Lab
+# Honeypot + SOC Lab
 
-## Overview
+[![Tests](https://github.com/seif999999/honeypot-soc-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/seif999999/honeypot-soc-lab/actions/workflows/tests.yml)
 
-A fully operational threat detection pipeline built to capture, analyze, and visualize real-world SSH attack data. A Cowrie SSH honeypot was deployed on an Oracle Cloud VPS in Frankfurt, Germany and left exposed to the public internet for 21 days. All 939,329 captured attack events were ingested into a self-hosted Wazuh SIEM via a custom Python indexing pipeline, analyzed with 18 purpose-built Python scripts, and documented in a formal threat intelligence report.
+I put a fake SSH server on the internet, recorded who attacked it, and traced the traffic back to five automated campaigns.
 
-The honeypot attracted attacks from 2,685 unique IP addresses across 101 countries within seconds of deployment. Analysis identified six simultaneous, independent attack campaigns — including the mdrfckr botnet (1,342 compromised nodes, shared SSH backdoor key), a Mirai variant (confirmed C2 at 45.81.234.64), a bendi.py cryptomining dropper, and a komari-monitor deployment campaign.
+**[Read the report (PDF)](docs/threat-report.pdf)** · [Markdown version](docs/threat-report.md)
 
-**[Read the full Threat Intelligence Report →](docs/threat-report.pdf)**
+## What I found
 
----
+In 13 days the honeypot logged **698,309 events** from **2,685 IP addresses**. The first malware arrived in under six minutes.
 
-## 🏗️ Architecture
+| Campaign | What it does | IPs | Share of events |
+|---|---|---:|---:|
+| Go brute-forcer | Guesses root passwords at very high speed | 4 | 59.5% |
+| mdrfckr | Plants an SSH key so it can come back later | 1,354 | 21.2% |
+| bendi.py worm | Copies itself between servers, installs a remote agent | 34 | 2.4% |
+| Redtail | Uploads a cryptominer and plants its own SSH key | 2 | 0.1% |
+| 10Gbins dropper | Downloads malware for several processor types | 1 | under 0.1% |
 
-![Architecture Diagram](docs/architecture.png)
+- **Changing the password is not enough.** Two campaigns plant an SSH key that survives it.
+- **The worm came only from Oracle Cloud.** All 34 of its IPs are Oracle addresses, and so was my server.
+- **The loudest attacker was not the most dangerous.** Two IPs made 57.2% of the noise and installed nothing.
 
-```
-Internet Attackers
-       │  SSH Port 22
-       ▼
-┌─────────────────────────┐
-│   Cowrie SSH Honeypot   │  Oracle Cloud VPS — Frankfurt, Germany
-│   158.180.54.157        │  Ubuntu 22.04 LTS
-└───────────┬─────────────┘
-            │ JSON logs → Filebeat
-            │ Tailscale tunnel (100.73.203.110 → 100.104.212.88)
-            ▼
-┌─────────────────────────┐
-│   Wazuh SIEM            │  Local Workstation — Windows 11
-│   Manager + Indexer     │  Docker Compose
-│   + Dashboard           │
-└───────────┬─────────────┘
-            │
-            ▼
-  Real-time Alerts · Dashboards · Threat Intelligence Report
-```
+![Events per day](docs/attack-timeline-daily.png)
+![Map of the 500 busiest source IPs](docs/attacker-map.png)
 
----
+## How it works
 
-## Wazuh SIEM Dashboard
+![Architecture diagram](docs/architecture.png)
 
-All 939,329 Cowrie events were indexed into OpenSearch and visualized in Wazuh:
+Cowrie runs on an Oracle Cloud server in Frankfurt. Logs travel over Tailscale to Wazuh on a local machine, and Python scripts turn the raw log into the report. More in [docs/architecture.md](docs/architecture.md).
 
-**All Events — 939,329 total**
-![Wazuh All Events](docs/wazuh-all-events.png)
+The collection ran for 21 days, and Wazuh indexed 939,329 events in total. The logs for the last eight days were not kept, so the report covers the 13 days that can still be checked.
 
-**Brute Force Attempts — 48,485 failed login events**
-![Wazuh Brute Force](docs/wazuh-brute-force.png)
+![Wazuh dashboard with all 939,329 events](docs/wazuh-all-events.png)
 
-**Post-Login Commands — 84,082 command input events**
-![Wazuh Commands](docs/wazuh-commands.png)
+## Try it
 
-**File Downloads — 10,756 download events**
-![Wazuh Downloads](docs/wazuh-downloads.png)
+Needs Python 3.10 or newer. The basic scripts use only the standard library and run on the bundled 100-event sample:
 
----
-
-## Attack Visualizations
-
-**Daily Attack Volume — May 2026**
-![Daily Timeline](docs/attack-timeline-daily.png)
-
-**Hourly Attack Volume by Hour of Day (UTC)**
-![Hourly Timeline](docs/attack-timeline-hourly.png)
-
-**Global Attacker Origins — 2,685 IPs across 101 Countries**
-![GeoIP Map](docs/attacker-map.png)
-
----
-
-## 📊 Key Findings
-
-> Full analysis in [docs/threat-report.pdf](docs/threat-report.pdf)
-
-| Metric | Value |
-|---|---|
-| Total Events Captured | 939,329 |
-| Unique Attacking IPs | 2,685 |
-| Countries of Origin | 101 |
-| Collection Period | May 13 – June 3, 2026 (21 days) |
-| Peak Attack Day | May 25, 2026 — 429,301 events |
-| Unique Usernames Tried | 2,125 |
-| Unique Passwords Tried | 28,529 |
-| RockYou Password Match Rate | 78.9% |
-| Post-Login Sessions | 60,826 |
-| Malware Samples Captured | 42 complete binaries |
-| MITRE ATT&CK Techniques | 12 |
-| Attack Campaigns Identified | 6 |
-
----
-
-## Key Threat Intelligence Findings
-
-### Six Simultaneous Attack Campaigns (Zero Infrastructure Overlap)
-
-**Campaign 1 — mdrfckr Botnet**
-- 1,342 compromised servers injecting an identical SSH backdoor RSA key
-- Go-based custom toolchain (SSH-2.0-Go client fingerprint)
-- 6,273 confirmed backdoor installations across the collection period
-- No prior public threat intelligence reporting identified — original research
-
-**Campaign 2 — Mirai Botnet Variant**
-- C2 server at `45.81.234.64` (15/91 VirusTotal detections)
-- Downloads architecture-specific binaries: armv6l, mips, mipsel, sh4, x86
-- Operating under Minecraft hosting cover infrastructure (`panel.minesucht.eu`)
-- Hardcoded credential `345gs5662d34` — Mirai family fingerprint
-
-**Campaign 3 — Generic Credential Stuffing**
-- 24,807 connection attempts via libssh_0.9.6-based tools
-- 78.9% of passwords match the RockYou breach wordlist
-
-**Campaign 4 — bendi.py Cryptomining**
-- 290 automated deployments of a Python cryptominer dropper
-- Full chain: apt-get → wget → execute → self-delete
-
-**Campaign 5 — komari-monitor**
-- 290 unauthorized deployments of legitimate server monitoring agent
-- curl-pipe-to-bash installer bypasses file-based detection
-
-**Campaign 6 — May 25 Carpet-Bombing**
-- Two IPs generated 429,301 events in a single day (10x daily average)
-- Nine consecutive hours of sustained high-volume brute force
-
-### Credential Intelligence
-- 93,976 login attempts across 21 days
-- 78.9% of unique passwords found in RockYou breach corpus
-- `345gs5662d34` — hardcoded Mirai credential, not in RockYou, 6,146 attempts
-- `mdrfckr` username — zero false positive campaign indicator
-
-### Infrastructure Analysis
-- 99/100 top attacking IPs already flagged in AbuseIPDB
-- Zero infrastructure overlap between any of the six campaigns
-- C2 server `45.81.234.64` running under gaming hosting cover with EOL software
-
----
-
-## Repository Structure
-
-```
-honeypot-soc-lab/
-├── README.md
-├── docs/
-│   ├── threat-report.pdf          ← Full threat intelligence report
-│   ├── architecture.md
-│   ├── runbook.md
-│   ├── attacker-map.png           ← GeoIP world map
-│   ├── attack-timeline-daily.png
-│   ├── attack-timeline-hourly.png
-│   ├── wazuh-all-events.png
-│   ├── wazuh-brute-force.png
-│   ├── wazuh-commands.png
-│   ├── wazuh-downloads.png
-│   ├── virustotal-45.81.234.64.png
-│   ├── ioc-ips.csv                ← 2,685 IPs with AbuseIPDB scores
-│   └── ioc-urls.csv               ← Malware download URLs
-├── honeypot/
-│   ├── setup.md
-│   └── sample-logs/               ← Anonymized real attack logs
-├── siem/
-│   ├── setup.md
-│   └── rules/                     ← Custom Wazuh detection rules (200001-200011)
-└── analysis/                      ← 18 Python analysis scripts
-    ├── parse_logs.py
-    ├── credential_analysis.py
-    ├── command_tracker.py
-    ├── mitre_mapping.py
-    ├── geo_analysis.py
-    ├── credential_intelligence.py
-    ├── session_replay.py
-    ├── find_downloads.py
-    ├── find_client_versions.py
-    ├── find_download_sessions.py
-    ├── extract_ssh_keys.py
-    ├── investigate_spike.py
-    ├── timeline_graph.py
-    ├── map_generator.py
-    ├── ioc_export.py
-    └── push_to_opensearch.py
-```
-
----
-
-## Technologies Used
-
-![Python](https://img.shields.io/badge/Python-3.10-blue)
-![Cowrie](https://img.shields.io/badge/Cowrie-2.9.19-green)
-![Wazuh](https://img.shields.io/badge/Wazuh-4.9.0-red)
-![Oracle Cloud](https://img.shields.io/badge/Oracle%20Cloud-Free%20Tier-orange)
-![Tailscale](https://img.shields.io/badge/Tailscale-VPN-blue)
-![License](https://img.shields.io/badge/License-MIT-yellow)
-
-| Component | Technology |
-|---|---|
-| Honeypot | Cowrie SSH Honeypot v2.9.19 |
-| SIEM | Wazuh 4.9.0 via Docker |
-| Cloud VPS | Oracle Cloud Free Tier (Frankfurt) |
-| Log Shipping | Custom Python OpenSearch indexer |
-| Tunnel | Tailscale |
-| Analysis | Python 3.10 (18 custom scripts) |
-| Threat Intel | AbuseIPDB, VirusTotal, ipinfo.io, Shodan |
-
----
-
-## 🚀 Reproducing This Project
-
-**1. Deploy the honeypot**
-Follow [honeypot/setup.md](honeypot/setup.md) — complete step-by-step guide for Oracle Cloud + Cowrie.
-
-**2. Deploy the SIEM**
-Follow [siem/setup.md](siem/setup.md) — Wazuh via Docker on Windows.
-
-**3. Connect the pipeline**
-Follow [docs/runbook.md](docs/runbook.md) — Tailscale + Filebeat setup and activation.
-
-**4. Run analysis**
 ```bash
-cd analysis
-python parse_logs.py --input ../honeypot/sample-logs/cowrie.json
-python geo_analysis.py --input ../honeypot/sample-logs/cowrie.json
-python credential_analysis.py --input ../honeypot/sample-logs/cowrie.json
-python command_tracker.py --input ../honeypot/sample-logs/cowrie.json
-python mitre_mapping.py --input ../honeypot/sample-logs/cowrie.json
+git clone https://github.com/seif999999/honeypot-soc-lab.git
+cd honeypot-soc-lab
+python analysis/parse_logs.py
+python analysis/campaigns.py
 ```
 
----
+Add `-i your-cowrie.json` to use your own log. Charts, the map, indexing and the PDF also need `pip install -r requirements.txt`.
 
-## 📄 Threat Intelligence Report
+```bash
+python -m unittest discover tests     # code and documentation tests
+python siem/tests/test_rules.py       # detection rules on real Wazuh 4.9.0 (needs Docker)
+```
 
-The full threat intelligence report is available at [docs/threat-report.pdf](docs/threat-report.pdf).
+## What is in the repository
 
-Report sections:
-1. Executive Summary
-2. Methodology
-3. Attack Overview
-4. Attacker Profiling
-5. Credential Analysis
-6. Command Analysis
-7. MITRE ATT&CK Mapping
-8. Indicators of Compromise
-9. Recommendations
-10. Conclusion
+| Path | Contents |
+|---|---|
+| `docs/` | Report, architecture, runbook, charts, indicator lists (`ioc-*.csv`, `campaign-ips.csv`) |
+| `analysis/campaigns.py` | Groups sessions into campaigns using explicit rules |
+| `analysis/report_facts.py` | Recomputes every number in the report |
+| `analysis/` (others) | Credentials, commands, geography, MITRE mapping, charts, IOC export, OpenSearch upload |
+| `siem/rules/` | 21 Wazuh detection rules |
+| `siem/tests/` | 25 test cases, run on the real Wazuh engine |
+| `honeypot/`, `siem/setup.md` | Setup guides, and an anonymised log sample |
 
----
+## Build your own
 
-## ✍️ Author
+1. [Set up the honeypot](honeypot/setup.md)
+2. [Set up Wazuh](siem/setup.md)
+3. [Run it day to day](docs/runbook.md)
 
-**Seif Allah Nazmy**
-3rd Year Computer Science Student — Cybersecurity Track
-German International University, Cairo
+Only do this on infrastructure you own, and check your cloud provider's terms first.
 
-[![LinkedIn](https://img.shields.io/badge/LinkedIn-seif--allah--nazmy-blue?style=flat&logo=linkedin)](https://www.linkedin.com/in/seif-allah-nazmy-a80a75241)
-[![GitHub](https://img.shields.io/badge/GitHub-seif999999-black?style=flat&logo=github)](https://github.com/seif999999)
+## Author
 
----
+**Seif Allah Nazmy**, Computer Science student (Cybersecurity), German International University, Cairo
+[LinkedIn](https://www.linkedin.com/in/seif-allah-nazmy-a80a75241) · [GitHub](https://github.com/seif999999)
 
-## ⚠️ Disclaimer
-
-This project is for educational and research purposes only. The honeypot is deployed on infrastructure owned and controlled by the author. All data collected is used solely for threat intelligence research. Ensure compliance with your jurisdiction and cloud provider terms of service before replicating this setup.
+For education and research. IP geolocation by [DB-IP](https://db-ip.com). World outline from [Natural Earth](https://www.naturalearthdata.com).

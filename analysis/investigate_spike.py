@@ -12,37 +12,15 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-try:
-    from parse_logs import read_cowrie_logs
-except ImportError:
-    read_cowrie_logs = None  # type: ignore[misc, assignment]
+from parse_logs import add_input_argument, parse_timestamp, read_cowrie_logs, run_cli
 
 
 TOP_HOURS = 10
 TOP_IPS = 20
-
-
-def parse_timestamp(raw: str) -> datetime | None:
-    """
-    Parse a Cowrie ISO-8601 timestamp into a timezone-aware datetime.
-
-    Args:
-        raw: Timestamp string (e.g. ``2026-05-26T00:00:33.948979Z``).
-
-    Returns:
-        UTC ``datetime`` object, or ``None`` if parsing fails.
-    """
-    if not raw:
-        return None
-    normalized = raw.replace("Z", "+00:00")
-    try:
-        return datetime.fromisoformat(normalized).astimezone(timezone.utc)
-    except ValueError:
-        return None
 
 
 def truncate_to_hour(ts: datetime) -> datetime:
@@ -67,12 +45,8 @@ def aggregate_by_hour(
         Tuple of ``(hourly_totals, hourly_event_types, hourly_ips)``.
 
     Raises:
-        RuntimeError: If ``parse_logs`` is not importable.
         FileNotFoundError: If ``log_path`` does not exist.
     """
-    if read_cowrie_logs is None:
-        raise RuntimeError("parse_logs module required; run from analysis/ directory")
-
     hourly_totals: Counter[datetime] = Counter()
     hourly_event_types: dict[datetime, Counter[str]] = defaultdict(Counter)
     hourly_ips: dict[datetime, Counter[str]] = defaultdict(Counter)
@@ -176,13 +150,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Investigate hourly attack spikes in Cowrie honeypot logs.",
     )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        required=True,
-        help="Path to Cowrie JSON log file",
-    )
+    add_input_argument(parser)
     parser.add_argument(
         "--top-hours",
         type=int,
@@ -220,13 +188,10 @@ def main() -> int:
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
     except OSError as exc:
         print(f"Error reading log file: {exc}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)

@@ -1,187 +1,143 @@
 <!--
-  Cowrie Honeypot — Phase 2 Detection Rules
+  Cowrie honeypot: campaign rules (IDs 200005-200017)
   honeypot-soc-lab | Author: Seif Allah Nazmy
 
-  Phase 2 rules: campaign-specific attacker behaviors derived from 13 days
-  of live honeypot data (2026-05-13 to 2026-05-26, 698,309 events, 2,685
-  unique attacker IPs). Each rule targets a concrete IOC or TTP fingerprint
-  observed repeatedly in the collected log file.
+  Each rule matches something recorded in the 13-day log (698,309 events,
+  13-26 May 2026). Counts in the comments can be reproduced with
+  analysis/campaigns.py and analysis/report_facts.py.
 
-  Rule ID range: 200005-200011
-  Selected to continue Phase 1 range (200001-200004) without conflict.
+  Every rule is a child (if_sid) of a baseline rule. Without that, Wazuh stops at
+  the first matching rule of the same level and the specific rule never fires.
 
-  MITRE ATT&CK references included per rule.
+  Tested against Wazuh 4.9.0 with siem/tests/test_rules.py.
 -->
 
-<group name="cowrie,honeypot,ssh">
+<group name="cowrie,honeypot,ssh,campaign,">
 
-  <!-- RULE 200005: SSH Backdoor Key Injection — mdrfckr Botnet
-       MITRE: T1098 - Account Manipulation
-       Tactic: Persistence | Severity: Critical (level 14)
+  <!-- ===== mdrfckr ===== -->
 
-       Real-world observation:
-       extract_ssh_keys.py found a single RSA public key (comment "mdrfckr")
-       injected into ~/.ssh/authorized_keys on 6,273 separate occasions across
-       1,342 unique source IPs. The command pattern is always:
-           echo "ssh-rsa AAAA...== mdrfckr" >> .ssh/authorized_keys
-       This establishes a persistent backdoor that survives password changes,
-       allowing the operator to re-enter any compromised host at will.
-       The scale (>93% of all authorized_keys events use the same key)
-       confirms this is a coordinated botnet campaign rather than opportunistic
-       access. -->
+  <!-- 6,273 injections from 1,342 IPs. Matches the key itself as well as its
+       comment, because the comment is trivial to change. -->
   <rule id="200005" level="14">
-    <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.command.input</field>
-    <field name="input" type="pcre2">authorized_keys</field>
-    <description>Honeypot: SSH backdoor key injection via authorized_keys — mdrfckr botnet campaign detected.</description>
-    <mitre>
-      <id>T1098</id>
-    </mitre>
-    <group>persistence,ssh_key_injection,botnet</group>
+    <if_sid>200003</if_sid>
+    <field name="input" type="pcre2">mdrfckr|AAAAB3NzaC1yc2EAAAABJQAAAQEArDp4cun2lhr4KUhBGE7VvAcwdli2a8dbnrTOrbMz1</field>
+    <description>Honeypot: mdrfckr SSH backdoor key planted by $(src_ip)</description>
+    <mitre><id>T1098.004</id></mitre>
+    <group>mdrfckr,persistence,</group>
   </rule>
 
-  <!-- RULE 200006: Root Password Change via chpasswd
-       MITRE: T1136 - Create Account
-       Tactic: Persistence | Severity: High (level 13)
-
-       Real-world observation:
-       credential_analysis.py identified chpasswd commands among post-login
-       activity on sessions that had already injected the mdrfckr key. The
-       sequence — inject SSH key, then change root password — is a two-step
-       account takeover: the key provides silent re-entry, the password change
-       locks out the legitimate owner and any competing attacker who may have
-       used the default credentials to gain initial access. -->
+  <!-- 100 password changes, each with a different random password. -->
   <rule id="200006" level="13">
-    <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.command.input</field>
-    <field name="input" type="pcre2">chpasswd</field>
-    <description>Honeypot: Root password change via chpasswd — account takeover attempt detected.</description>
-    <mitre>
-      <id>T1136</id>
-    </mitre>
-    <group>account_takeover,persistence</group>
+    <if_sid>200003</if_sid>
+    <field name="input" type="pcre2">\bchpasswd\b</field>
+    <description>Honeypot: account password changed with chpasswd by $(src_ip)</description>
+    <mitre><id>T1098</id></mitre>
+    <group>persistence,</group>
   </rule>
 
-  <!-- RULE 200007: Cryptominer Dropper bendi.py
-       MITRE: T1496 - Resource Hijacking
-       Tactic: Impact | Severity: Critical (level 15)
-
-       Real-world observation:
-       command_tracker.py surfaced "bendi.py" as a recurring filename in
-       post-login command sequences. The script is fetched from an attacker-
-       controlled host and executed directly. The naming pattern ("bendi") and
-       execution method (curl | python or wget then python bendi.py) match
-       documented cryptomining dropper campaigns that deploy XMRig or
-       compatible Monero miners on compromised Linux servers. Level 15 is
-       assigned because execution of bendi.py indicates the host has already
-       been compromised and active resource exfiltration is underway. -->
-  <rule id="200007" level="15">
-    <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.command.input</field>
-    <field name="input" type="pcre2">bendi\.py</field>
-    <description>Honeypot: CRITICAL — Cryptominer dropper bendi.py detected — active cryptomining campaign.</description>
-    <mitre>
-      <id>T1496</id>
-    </mitre>
-    <group>cryptominer,malware,critical</group>
-  </rule>
-
-  <!-- RULE 200008: Competing Malware Killed via pkill
-       MITRE: T1562 - Impair Defenses
-       Tactic: Defense Evasion | Severity: Medium-High (level 10)
-
-       Real-world observation:
-       session_replay.py and command_tracker.py both show pkill appearing in
-       automated post-login scripts. Common targets include miner process names,
-       other botnet agents, and watchdog daemons. This is characteristic of
-       "botnet competition" — each new campaign kills existing malware before
-       installing its own payload to claim exclusive use of the host's CPU.
-       The presence of pkill in a post-compromise session is therefore a
-       reliable signal that an automated infection workflow is executing,
-       even when the payload binary name is unknown or obfuscated. -->
+  <!-- 98 sessions. Kills rival malware and empties /etc/hosts.deny. -->
   <rule id="200008" level="10">
-    <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.command.input</field>
-    <field name="input" type="pcre2">pkill</field>
-    <description>Honeypot: Competing malware killed via pkill — active botnet competition detected.</description>
-    <mitre>
-      <id>T1562</id>
-    </mitre>
-    <group>defense_evasion,botnet</group>
+    <if_sid>200003</if_sid>
+    <field name="input" type="pcre2">\bpkill\b|/etc/hosts\.deny</field>
+    <description>Honeypot: rival processes killed or access rules cleared by $(src_ip)</description>
+    <mitre><id>T1562</id></mitre>
+    <group>defense_evasion,</group>
   </rule>
 
-  <!-- RULE 200009: Known Mirai Credential — 345gs5662d34
-       MITRE: T1078 - Valid Accounts
-       Tactic: Initial Access | Severity: High (level 12)
-
-       Real-world observation:
-       credential_analysis.py ranked "345gs5662d34" as the single most common
-       password observed in the dataset with 6,146 attempts, followed by
-       "3245gs5662d34" with 6,122 attempts. These credential strings are not
-       dictionary words; they are default credentials embedded in a specific
-       Mirai botnet variant and have appeared in public Mirai source code leaks.
-       A successful login using this credential therefore indicates the attacker
-       is running Mirai or a derivative — enabling higher-confidence attribution
-       and automatic escalation compared to a generic brute-force success alert. -->
+  <!-- All 6,146 attempts with this pair FAILED, so this must be a child of the
+       failed-login rule. 1,296 of the 1,304 IPs also planted the mdrfckr key. -->
   <rule id="200009" level="12">
-    <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.login.success</field>
-    <field name="username" type="pcre2">345gs5662d34</field>
-    <description>Honeypot: Known Mirai botnet credential 345gs5662d34 detected — botnet fingerprint confirmed.</description>
-    <mitre>
-      <id>T1078</id>
-    </mitre>
-    <group>botnet,known_malware,mirai</group>
+    <if_sid>200001</if_sid>
+    <field name="username">^345gs5662d34$</field>
+    <description>Honeypot: mdrfckr check credential 345gs5662d34 from $(src_ip)</description>
+    <mitre><id>T1110</id></mitre>
+    <group>mdrfckr,</group>
   </rule>
 
-  <!-- ================================================================
-       RULE 200010: File Download from Honeypot
-       Fires on ANY file download attempt via Cowrie.
-       Derived from real observation: attacker at 176.65.139.213
-       downloaded Mirai binaries from confirmed C2 server 45.81.234.64
-       (armv6l, mips, mipsel, sh4, x86, 10Gbins.sh)
-
-       MITRE: T1105 — Ingress Tool Transfer
-       Tactic: Command and Control | Severity: Critical (level 13)
-
-       Note: url field does not support pcre2 in Wazuh.
-       Any file download on a honeypot is inherently malicious.
-       C2 server 45.81.234.64 confirmed malicious — 11/91 VirusTotal vendors.
-  ================================================================ -->
-  <rule id="200010" level="13">
-    <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.session.file_download</field>
-    <description>Honeypot: CRITICAL — File download attempt detected — possible Mirai binary or malware staging from confirmed C2 infrastructure</description>
-    <mitre>
-      <id>T1105</id>
-    </mitre>
-    <group>malware,c2,mirai,critical</group>
+  <!-- The matching second step: 6,122 logins with this password, all accepted. -->
+  <rule id="200012" level="12">
+    <if_sid>200002</if_sid>
+    <field name="password">^3245gs5662d34$</field>
+    <description>Honeypot: mdrfckr check credential 3245gs5662d34 from $(src_ip)</description>
+    <mitre><id>T1078</id></mitre>
+    <group>mdrfckr,</group>
   </rule>
 
-  <!-- RULE 200011: Go-Based SSH Botnet Scanner — SSH-2.0-Go
-       MITRE: T1595 - Active Scanning
-       Tactic: Reconnaissance | Severity: Medium (level 11)
+  <!-- ===== bendi.py worm and komari agent ===== -->
 
-       Real-world observation:
-       find_client_versions.py showed SSH-2.0-Go as the single most common
-       client version string with 62,372 occurrences — representing 66% of all
-       version events and far exceeding any legitimate SSH client. The Go SSH
-       library (golang.org/x/crypto/ssh) does not set a custom version banner
-       by default, so "SSH-2.0-Go" is the literal default string emitted by
-       custom-built Go tools such as scanner bots and automated exploit
-       frameworks. Notably, extract_ssh_keys.py confirmed that the mdrfckr
-       botnet — which performed 6,273 key injections — is primarily driven by
-       Go-based tooling, making SSH-2.0-Go an effective campaign fingerprint
-       for early detection before any login attempt succeeds. -->
-  <rule id="200011" level="11">
-    <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.client.version</field>
-    <field name="version" type="pcre2">SSH-2\.0-Go</field>
-    <description>Honeypot: Go-based SSH botnet scanner detected — mdrfckr campaign fingerprint SSH-2.0-Go identified.</description>
-    <mitre>
-      <id>T1595</id>
-    </mitre>
-    <group>reconnaissance,botnet,go_scanner</group>
+  <!-- 290 runs from 24 IPs, all in Oracle Cloud. -->
+  <rule id="200007" level="14">
+    <if_sid>200003</if_sid>
+    <field name="input" type="pcre2">bendi\.py</field>
+    <description>Honeypot: bendi.py worm run by $(src_ip)</description>
+    <mitre><id>T1059.006</id></mitre>
+    <group>bendi,worm,</group>
+  </rule>
+
+  <!-- Same 290 sessions as bendi.py. Komari is a legitimate tool: on a real
+       server, alert on the callback address rather than on the name alone. -->
+  <rule id="200013" level="13">
+    <if_sid>200003</if_sid>
+    <field name="input" type="pcre2">komari-agent|sexy\.pp\.ua</field>
+    <description>Honeypot: unauthorised komari agent installed by $(src_ip)</description>
+    <mitre><id>T1219</id></mitre>
+    <group>bendi,persistence,</group>
+  </rule>
+
+  <rule id="200017" level="12">
+    <if_sid>200002</if_sid>
+    <field name="password" type="pcre2">^(LeitboGi0ro|smo@@kkklss)$</field>
+    <description>Honeypot: bendi.py worm credential accepted from $(src_ip)</description>
+    <mitre><id>T1078</id></mitre>
+    <group>bendi,</group>
+  </rule>
+
+  <!-- ===== Redtail ===== -->
+
+  <rule id="200014" level="14">
+    <if_sid>200018</if_sid>
+    <field name="filename" type="pcre2">^redtail\.</field>
+    <description>Honeypot: Redtail miner $(filename) uploaded by $(src_ip)</description>
+    <mitre><id>T1496</id></mitre>
+    <group>redtail,cryptominer,</group>
+  </rule>
+
+  <rule id="200015" level="15">
+    <if_sid>200003</if_sid>
+    <field name="input" type="pcre2">rsa-key-20230629</field>
+    <description>Honeypot: Redtail SSH backdoor key planted by $(src_ip)</description>
+    <mitre><id>T1098.004</id></mitre>
+    <group>redtail,persistence,</group>
+  </rule>
+
+  <!-- ===== Other ===== -->
+
+  <!-- url is a built-in Wazuh field, so it uses <url>, not <field name="url">. -->
+  <rule id="200010" level="14">
+    <if_sid>200004</if_sid>
+    <url type="pcre2">^https?://45\.81\.234\.64/</url>
+    <description>Honeypot: malware downloaded from 45.81.234.64 by $(src_ip)</description>
+    <mitre><id>T1105</id></mitre>
+    <group>malware,</group>
+  </rule>
+
+  <!-- HASSH shared by the four brute-force IPs behind 60% of the log. The plain
+       "SSH-2.0-Go" banner is too common to alert on: 295 IPs used it. -->
+  <rule id="200011" level="10">
+    <if_sid>200021</if_sid>
+    <field name="hassh">^01ca35584ad5a1b66cf6a9846b5b2821$</field>
+    <description>Honeypot: Go brute-force tool fingerprint from $(src_ip)</description>
+    <mitre><id>T1110</id></mitre>
+    <group>brute_force,</group>
+  </rule>
+
+  <!-- Catches keys from campaigns not seen yet. -->
+  <rule id="200016" level="12">
+    <if_sid>200003</if_sid>
+    <field name="input" type="pcre2">>\s*\S*authorized_keys</field>
+    <description>Honeypot: unknown SSH key written to authorized_keys by $(src_ip)</description>
+    <mitre><id>T1098.004</id></mitre>
+    <group>persistence,</group>
   </rule>
 
 </group>

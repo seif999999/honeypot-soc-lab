@@ -14,10 +14,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-try:
-    from parse_logs import read_cowrie_logs
-except ImportError:
-    read_cowrie_logs = None  # type: ignore[misc, assignment]
+from parse_logs import add_input_argument, read_cowrie_logs, run_cli
 
 
 CLIENT_VERSION_EVENT = "cowrie.client.version"
@@ -35,12 +32,8 @@ def extract_client_versions(log_path: Path) -> Counter[str]:
         Counter mapping version strings to occurrence counts.
 
     Raises:
-        RuntimeError: If ``parse_logs`` is not importable.
         FileNotFoundError: If ``log_path`` does not exist.
     """
-    if read_cowrie_logs is None:
-        raise RuntimeError("parse_logs module required; run from analysis/ directory")
-
     version_counts: Counter[str] = Counter()
 
     for event in read_cowrie_logs(log_path):
@@ -106,13 +99,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Report top SSH client versions from Cowrie logs.",
     )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        required=True,
-        help="Path to Cowrie JSON log file",
-    )
+    add_input_argument(parser)
     parser.add_argument(
         "--top",
         type=int,
@@ -138,13 +125,10 @@ def main() -> int:
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
     except OSError as exc:
         print(f"Error reading log file: {exc}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)

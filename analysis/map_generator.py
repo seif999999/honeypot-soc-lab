@@ -3,8 +3,9 @@
 Interactive world map of Cowrie SSH honeypot attacker source IPs.
 
 Streams newline-delimited Cowrie JSON logs, geolocates the top 500 attacker
-IPs via the ipinfo.io free API, and renders them on a dark Folium basemap
-with circle markers sized by event volume.
+IPs via the ipinfo.io free API, and renders them on a dark world outline
+with circle markers sized by event volume. The outline is a local file, so
+the map needs no tile provider or API key.
 """
 
 from __future__ import annotations
@@ -15,22 +16,21 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import folium
 import httpx
+
+from parse_logs import add_input_argument, read_cowrie_logs, run_cli
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_LOG_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "honeypot"
-    / "sample-logs"
-    / "all-cowrie-logs.json"
-)
 OUTPUT_MAP = Path(__file__).resolve().parent.parent / "docs" / "attacker-map.html"
+
+# Natural Earth 1:110m land, public domain (naturalearthdata.com).
+WORLD_OUTLINE = Path(__file__).resolve().parent / "data" / "world-land-110m.geojson"
 
 IPINFO_URL = "https://ipinfo.io/{ip}/json"
 TOP_IP_LIMIT = 500
@@ -41,55 +41,6 @@ MIN_RADIUS = 3
 MAX_RADIUS = 20
 MARKER_COLOR = "#ff4444"
 MARKER_OPACITY = 0.7
-
-
-def resolve_log_path(path: Path) -> Path:
-    """
-    Resolve a Cowrie log path that may be a file or a wrapper directory.
-
-    Args:
-        path: User-supplied path to the log file or containing directory.
-
-    Returns:
-        Resolved path to the actual newline-delimited JSON log file.
-
-    Raises:
-        FileNotFoundError: If no readable log file can be located.
-    """
-    if path.is_file():
-        return path
-    if path.is_dir():
-        nested = path / path.name
-        if nested.is_file():
-            return nested
-        json_files = sorted(path.glob("*.json"))
-        if len(json_files) == 1:
-            return json_files[0]
-    raise FileNotFoundError(f"Log file not found: {path}")
-
-
-def iter_cowrie_events(log_path: Path) -> Iterator[dict[str, Any]]:
-    """
-    Yield parsed Cowrie events from a newline-delimited JSON log file.
-
-    Malformed lines are skipped silently so large exports can be processed
-    without halting on occasional corruption.
-
-    Args:
-        log_path: Path to the Cowrie JSON log file.
-
-    Yields:
-        Parsed event dictionaries.
-    """
-    with log_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
 
 
 def count_events_by_ip(log_path: Path) -> Counter[str]:
@@ -103,7 +54,7 @@ def count_events_by_ip(log_path: Path) -> Counter[str]:
         Counter mapping ``src_ip`` values to event counts.
     """
     ip_counts: Counter[str] = Counter()
-    for event in iter_cowrie_events(log_path):
+    for event in read_cowrie_logs(log_path):
         ip = event.get("src_ip")
         if ip:
             ip_counts[str(ip)] += 1
@@ -256,9 +207,16 @@ def build_map(
     attack_map = folium.Map(
         location=[20, 0],
         zoom_start=2,
-        tiles="CartoDB dark_matter",
-        attr="© OpenStreetMap contributors © CARTO",
+        tiles=None,
     )
+    attack_map.get_root().header.add_child(
+        folium.Element("<style>.leaflet-container { background: #14181d !important; }</style>")
+    )
+    folium.GeoJson(
+        json.loads(WORLD_OUTLINE.read_text(encoding="utf-8")),
+        style_function=lambda _: {"color": "#56616d", "weight": 0.7, "fillColor": "#2c343d", "fillOpacity": 1},
+        interactive=False,
+    ).add_to(attack_map)
 
     add_title_overlay(attack_map)
 
@@ -338,13 +296,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate an interactive attacker geolocation map from Cowrie logs.",
     )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        default=DEFAULT_LOG_PATH,
-        help="Path to Cowrie JSON log file (default: sample logs)",
-    )
+    add_input_argument(parser)
     return parser.parse_args()
 
 
@@ -357,12 +309,7 @@ def main() -> int:
     """
     args = parse_args()
 
-    try:
-        log_path = resolve_log_path(args.input)
-    except FileNotFoundError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
+    log_path = args.input
     try:
         print(f"Reading log file: {log_path}")
         ip_counts = count_events_by_ip(log_path)
@@ -388,4 +335,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)

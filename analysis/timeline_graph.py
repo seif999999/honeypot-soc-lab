@@ -10,26 +10,20 @@ SOC reporting and portfolio documentation.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+
+from parse_logs import add_input_argument, parse_timestamp, read_cowrie_logs, run_cli
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_LOG_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "honeypot"
-    / "sample-logs"
-    / "all-cowrie-logs.json"
-)
 OUTPUT_DAILY = (
     Path(__file__).resolve().parent.parent / "docs" / "attack-timeline-daily.png"
 )
@@ -42,74 +36,7 @@ HOURLY_BAR_COLOR = "#8b0000"
 AVERAGE_LINE_COLOR = "red"
 GRID_COLOR = "#cccccc"
 GRID_ALPHA = 0.3
-FIGURE_DPI = 300
-
-
-def resolve_log_path(path: Path) -> Path:
-    """
-    Resolve a Cowrie log path that may be a file or a wrapper directory.
-
-    Args:
-        path: User-supplied path to the log file or containing directory.
-
-    Returns:
-        Resolved path to the actual newline-delimited JSON log file.
-
-    Raises:
-        FileNotFoundError: If no readable log file can be located.
-    """
-    if path.is_file():
-        return path
-    if path.is_dir():
-        nested = path / path.name
-        if nested.is_file():
-            return nested
-        json_files = sorted(path.glob("*.json"))
-        if len(json_files) == 1:
-            return json_files[0]
-    raise FileNotFoundError(f"Log file not found: {path}")
-
-
-def iter_cowrie_events(log_path: Path) -> Iterator[dict[str, Any]]:
-    """
-    Yield parsed Cowrie events from a newline-delimited JSON log file.
-
-    Malformed lines are skipped silently.
-
-    Args:
-        log_path: Path to the Cowrie JSON log file.
-
-    Yields:
-        Parsed event dictionaries.
-    """
-    with log_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
-
-def parse_timestamp(raw: str) -> datetime | None:
-    """
-    Parse a Cowrie ISO-8601 timestamp into a timezone-aware datetime.
-
-    Args:
-        raw: Timestamp string (e.g. ``2026-05-26T00:00:33.948979Z``).
-
-    Returns:
-        UTC ``datetime`` object, or ``None`` if parsing fails.
-    """
-    if not raw:
-        return None
-    normalized = raw.replace("Z", "+00:00")
-    try:
-        return datetime.fromisoformat(normalized).astimezone(timezone.utc)
-    except ValueError:
-        return None
+FIGURE_DPI = 150
 
 
 def collect_timestamps(log_path: Path) -> list[datetime]:
@@ -123,7 +50,7 @@ def collect_timestamps(log_path: Path) -> list[datetime]:
         List of parsed UTC datetime objects.
     """
     timestamps: list[datetime] = []
-    for event in iter_cowrie_events(log_path):
+    for event in read_cowrie_logs(log_path):
         ts = parse_timestamp(str(event.get("timestamp") or ""))
         if ts is not None:
             timestamps.append(ts)
@@ -173,7 +100,7 @@ def plot_daily_chart(daily_counts: Counter[datetime], output_path: Path) -> None
     """
     sorted_days = sorted(daily_counts.keys())
     values = [daily_counts[day] for day in sorted_days]
-    daily_average = 44729
+    daily_average = sum(values) / len(values)
 
     fig, ax = plt.subplots(figsize=(14, 6))
     ax.bar(sorted_days, values, color=DAILY_BAR_COLOR, width=0.8, edgecolor="none")
@@ -186,12 +113,12 @@ def plot_daily_chart(daily_counts: Counter[datetime], output_path: Path) -> None
         label=f"Daily average ({daily_average:,.0f})",
     )
 
-    ax.set_title("SSH Honeypot — Daily Attack Volume (May 2026)", fontsize=14, fontweight="bold")
+    ax.set_title(f"Events per day, {sorted_days[0]:%d %b} to {sorted_days[-1]:%d %b %Y} (UTC)", fontsize=14, fontweight="bold")
     ax.set_xlabel("Date")
-    ax.set_ylabel("Attack Events")
+    ax.set_ylabel("Events")
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
     ax.grid(axis="y", color=GRID_COLOR, alpha=GRID_ALPHA)
-    ax.legend(loc="upper right")
+    ax.legend(loc="upper left")
 
     plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
     fig.tight_layout()
@@ -216,12 +143,12 @@ def plot_hourly_chart(hourly_counts: Counter[int], output_path: Path) -> None:
     ax.bar(hours, values, color=HOURLY_BAR_COLOR, width=0.8, edgecolor="none")
 
     ax.set_title(
-        "SSH Honeypot — Attack Volume by Hour of Day (UTC)",
+        "Events by hour of day (UTC)",
         fontsize=14,
         fontweight="bold",
     )
     ax.set_xlabel("Hour (UTC)")
-    ax.set_ylabel("Total Attack Events")
+    ax.set_ylabel("Events")
     ax.set_xticks(hours)
     ax.set_xticklabels([f"{h:02d}" for h in hours])
 
@@ -269,13 +196,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate daily and hourly attack volume charts from Cowrie logs.",
     )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        default=DEFAULT_LOG_PATH,
-        help="Path to Cowrie JSON log file (default: sample logs)",
-    )
+    add_input_argument(parser)
     return parser.parse_args()
 
 
@@ -288,12 +209,7 @@ def main() -> int:
     """
     args = parse_args()
 
-    try:
-        log_path = resolve_log_path(args.input)
-    except FileNotFoundError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
+    log_path = args.input
     try:
         print(f"Reading log file: {log_path}")
         timestamps = collect_timestamps(log_path)
@@ -323,4 +239,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)

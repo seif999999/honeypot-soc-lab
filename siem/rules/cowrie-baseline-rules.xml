@@ -1,69 +1,79 @@
 <!--
-  Cowrie Honeypot — Baseline Detection Rules
+  Cowrie honeypot: baseline rules (IDs 200001-200004, 200018-200021)
   honeypot-soc-lab | Author: Seif Allah Nazmy
 
-  Phase 1 rules: universal SSH attack patterns observed on any honeypot.
-  These rules fire regardless of attacker origin or credentials used.
+  One rule per kind of attacker activity. They work on any Cowrie sensor.
+  The campaign rules in cowrie-phase2-rules.xml build on these with if_sid,
+  so load both files together.
 
-  Rule ID range: 200001-200004
-  Selected to avoid conflict with Wazuh default rules (which use 100001).
-
-  MITRE ATT&CK references included per rule.
+  Tested against Wazuh 4.9.0 with siem/tests/test_rules.py.
 -->
 
-<group name="cowrie,honeypot,ssh">
+<group name="cowrie,honeypot,ssh,">
 
-  <!-- RULE 200001: SSH Brute Force Attempt
-       MITRE: T1110.001 - Brute Force: Password Guessing
-       Tactic: Credential Access | Severity: Medium (level 6) -->
-  <rule id="200001" level="6">
+  <rule id="200001" level="5">
     <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.login.failed</field>
-    <description>Honeypot: SSH brute force login attempt</description>
-    <mitre>
-      <id>T1110.001</id>
-    </mitre>
-    <group>authentication_failed,brute_force</group>
+    <field name="eventid">^cowrie.login.failed$</field>
+    <description>Honeypot: failed SSH login from $(src_ip)</description>
+    <mitre><id>T1110</id></mitre>
+    <group>authentication_failed,</group>
   </rule>
 
-  <!-- RULE 200002: Successful Honeypot Login
-       MITRE: T1110.001 - Brute Force: Password Guessing (success)
-       Tactic: Credential Access | Severity: High (level 10) -->
-  <rule id="200002" level="10">
+  <rule id="200002" level="8">
     <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.login.success</field>
-    <description>Honeypot: Successful SSH login — attacker now in interactive session</description>
-    <mitre>
-      <id>T1110.001</id>
-    </mitre>
-    <group>authentication_success,honeypot_compromise</group>
+    <field name="eventid">^cowrie.login.success$</field>
+    <description>Honeypot: SSH login accepted for $(username) from $(src_ip)</description>
+    <mitre><id>T1078</id></mitre>
+    <group>authentication_success,</group>
   </rule>
 
-  <!-- RULE 200003: Post-Login Command Execution
-       MITRE: T1059 - Command and Scripting Interpreter
-       Tactic: Execution | Severity: High (level 10)
-       Requires interact_enabled = true in cowrie.cfg -->
-  <rule id="200003" level="10">
+  <rule id="200003" level="8">
     <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.command.input</field>
-    <description>Honeypot: Attacker executed post-login command</description>
-    <mitre>
-      <id>T1059</id>
-    </mitre>
-    <group>command_execution,post_compromise</group>
+    <field name="eventid">^cowrie.command.input$</field>
+    <description>Honeypot: command run after login from $(src_ip)</description>
+    <mitre><id>T1059.004</id></mitre>
+    <group>command_execution,</group>
   </rule>
 
-  <!-- RULE 200004: Malware Download Attempt
-       MITRE: T1105 - Ingress Tool Transfer
-       Tactic: Command and Control | Severity: Critical (level 13) -->
-  <rule id="200004" level="13">
+  <!-- Cowrie also reports shell redirects (echo x > file) as "downloads", so this
+       base rule stays at a medium level. A known bad host raises 200010. -->
+  <rule id="200004" level="8">
     <decoded_as>json</decoded_as>
-    <field name="eventid">cowrie.session.file_download</field>
-    <description>Honeypot: CRITICAL — Attacker attempted file download — possible malware staging</description>
-    <mitre>
-      <id>T1105</id>
-    </mitre>
-    <group>malware,file_download,critical</group>
+    <field name="eventid">^cowrie.session.file_download$</field>
+    <description>Honeypot: file written or downloaded by $(src_ip)</description>
+    <mitre><id>T1105</id></mitre>
+    <group>file_download,</group>
+  </rule>
+
+  <rule id="200018" level="10">
+    <decoded_as>json</decoded_as>
+    <field name="eventid">^cowrie.session.file_upload$</field>
+    <description>Honeypot: file $(filename) uploaded by $(src_ip)</description>
+    <mitre><id>T1105</id></mitre>
+    <group>file_upload,</group>
+  </rule>
+
+  <rule id="200019" level="6">
+    <decoded_as>json</decoded_as>
+    <field name="eventid">^cowrie.direct-tcpip.request$</field>
+    <description>Honeypot: $(src_ip) tried to use the server as a proxy</description>
+    <mitre><id>T1090</id></mitre>
+    <group>proxy,</group>
+  </rule>
+
+  <rule id="200020" level="10" frequency="8" timeframe="60">
+    <if_matched_sid>200001</if_matched_sid>
+    <same_field>src_ip</same_field>
+    <description>Honeypot: SSH brute force, 8 failed logins in 60 seconds from $(src_ip)</description>
+    <mitre><id>T1110</id></mitre>
+    <group>authentication_failures,</group>
+  </rule>
+
+  <!-- Level 0: no alert. Parent for fingerprint rules such as 200011. -->
+  <rule id="200021" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="eventid">^cowrie.client.kex$</field>
+    <description>Honeypot: SSH client fingerprint recorded</description>
   </rule>
 
 </group>

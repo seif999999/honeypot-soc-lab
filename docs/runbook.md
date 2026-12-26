@@ -1,294 +1,95 @@
-# Security Operations Runbook
-## Honeypot + SIEM Pipeline — Operational Guide
+# Runbook
 
-| | |
-|---|---|
-| **Author** | Seif Allah Nazmy |
-| **Version** | 1.0 |
-| **Last Updated** | May 2026 |
-| **Classification** | Internal |
+Short instructions for running the lab. First-time setup is in [honeypot/setup.md](../honeypot/setup.md) and [siem/setup.md](../siem/setup.md).
 
----
+Addresses and secrets are placeholders. Never write real ones in this file.
 
-## 1. System Overview
+## Connect
 
-This runbook covers the operation and maintenance of a two-component threat detection pipeline consisting of a Cowrie SSH honeypot deployed on Oracle Cloud Infrastructure and a Wazuh SIEM running locally via Docker. The honeypot captures real attack data from the public internet and ships it via Filebeat through a Tailscale encrypted tunnel to the Wazuh SIEM for real-time analysis, alerting, and threat intelligence generation.
-
-**Pipeline:**
-```
-Internet Attackers → Cowrie (OCI Frankfurt) → Filebeat → Tailscale → Wazuh (Legion) → Dashboard
-```
-
----
-
-## 2. System Reference
-
-### 2.1 Infrastructure Details
-| Component | Value |
-|---|---|
-| Honeypot public IP | 158.180.54.157 |
-| Honeypot Tailscale IP | 100.73.203.110 |
-| SIEM Tailscale IP | 100.104.212.88 |
-| Honeypot SSH port | 22222 |
-| Cowrie listening port | 2222 |
-| Filebeat → Wazuh port | 5044 |
-| Wazuh dashboard | https://localhost |
-| Wazuh dashboard port | 443 |
-| Wazuh API port | 56000 |
-
-### 2.2 Credentials
-| System | Username | Password |
-|---|---|---|
-| Wazuh dashboard | admin | SecretPassword |
-| Oracle VPS | ubuntu | key-based auth only |
-
-### 2.3 Key File Locations
-| File | Location |
-|---|---|
-| SSH private key | C:\Users\smnam\OneDrive\Documents\ssh key\ssh-keys\ssh-keys.key |
-| Cowrie logs | /home/cowrie/cowrie/var/log/cowrie/cowrie.json |
-| Cowrie config | /home/cowrie/cowrie/etc/cowrie.cfg |
-| Filebeat config | /etc/filebeat/filebeat.yml |
-| Wazuh docker files | C:\Users\smnam\wazuh-docker\single-node\ |
-
----
-
-## 3. Connecting to Systems
-
-### 3.1 Connect to Honeypot VPS
 ```powershell
-ssh -i "C:\Users\smnam\OneDrive\Documents\ssh key\ssh-keys\ssh-keys.key" ubuntu@158.180.54.157 -p 22222
+ssh -i C:\path\to\your-key.key -p 22222 ubuntu@VPS_IP
 ```
 
-### 3.2 Switch to Cowrie User
+Wazuh dashboard: `https://localhost`
+
+## Daily check
+
+On the honeypot:
+
+```bash
+sudo ss -tlnp | grep 2222                                               # Cowrie is listening
+sudo tail -n 1 /home/cowrie/cowrie/var/log/cowrie/cowrie.json           # the last event is recent
+sudo systemctl is-active wazuh-agent                                    # the agent runs (live mode only)
+df -h /                                                                 # there is free disk space
+```
+
+An open port 22 is attacked constantly. If the last event is hours old, something is wrong.
+
+## Start, stop, restart Cowrie
+
 ```bash
 sudo su - cowrie
-cd cowrie
-source cowrie-env/bin/activate
+cd cowrie && . cowrie-env/bin/activate
+cowrie status     # or: start, stop, restart
 ```
 
-### 3.3 Access Wazuh Dashboard
-Open browser → `https://localhost` → accept certificate warning → login with `admin` / `SecretPassword`
+## Back up the logs
 
----
+**Do this every week, and always before deleting the server.** The last eight days of this project's own collection were lost because the logs were not kept.
 
-## 4. Daily Health Checks
+Cowrie starts a new file each day, so copy all of them:
 
-Run these checks daily to confirm the pipeline is operating correctly.
-
-### 4.1 Check Cowrie is Running
 ```bash
-cowrie status
+sudo sh -c 'cat /home/cowrie/cowrie/var/log/cowrie/cowrie.json*' | gzip > ~/cowrie-$(date +%F).json.gz
 ```
-Expected output: `cowrie is running (PID: XXXXX)`
 
-### 4.2 Check Events Being Collected
-```bash
-cat var/log/cowrie/cowrie.json | wc -l
-```
-Expected: number increasing daily. If static for 24+ hours → investigate.
+Then, on your computer:
 
-### 4.3 Check Latest Events
-```bash
-tail -5 var/log/cowrie/cowrie.json
-```
-Expected: recent timestamps. If last event is hours old → Cowrie may have stopped.
-
-### 4.4 Check Filebeat is Running (when active)
-```bash
-sudo systemctl status filebeat
-```
-Expected: `active (running)`
-
-### 4.5 Check Tailscale Tunnel
-```bash
-sudo tailscale status
-```
-Expected: both `cowrie-honeypot` and `legion` showing as connected.
-
-### 4.6 Check Wazuh Containers
 ```powershell
-docker ps
-```
-Expected: three containers running — `wazuh.manager`, `wazuh.indexer`, `wazuh.dashboard`
-
----
-
-## 5. Starting and Stopping Components
-
-### 5.1 Start Cowrie
-```bash
-# As cowrie user with venv active
-cowrie start
+scp -i C:\path\to\your-key.key -P 22222 "ubuntu@VPS_IP:cowrie-*.json.gz" C:\path\to\backup\
+python analysis\parse_logs.py -i C:\path\to\backup\cowrie-YYYY-MM-DD.json.gz
 ```
 
-### 5.2 Stop Cowrie
-```bash
-cowrie stop
-```
+Check that the first and last dates are what you expect before you delete anything.
 
-### 5.3 Restart Cowrie
+Captured files are in `/home/cowrie/cowrie/var/lib/cowrie/downloads/`. **Treat them as live malware.** If you copy them, use a password-protected archive and open it only in an isolated virtual machine.
+
+## When something breaks
+
+| Symptom | First steps |
+|---|---|
+| Cowrie stopped | `cowrie start`, then read `var/log/cowrie/cowrie.log`. Check `df -h` and `free -m` |
+| No events, but Cowrie is running | `sudo iptables -t nat -L PREROUTING -n`. The redirect from 22 to 2222 must be there |
+| Dashboard does not open | `docker compose ps`, then `docker compose up -d` |
+| No live alerts | See [Problems](../siem/setup.md#problems) in the Wazuh guide |
+| Tailscale down | `sudo tailscale up` |
+
+## If the honeypot itself is compromised
+
+Signs: an unknown process outside the `cowrie` user, a login you do not recognise in `last`, or unexpected outgoing traffic.
+
+1. Stop the instance in the Oracle console. Do not try to clean it.
+2. Remove it from Tailscale.
+3. Replace the admin SSH key and any other key that was on it.
+4. Build a new server from the setup guide.
+
+## Update
+
+Cowrie, as the `cowrie` user in `~/cowrie` with the environment active:
+
 ```bash
+git fetch --tags
+git checkout <new version tag>
+pip install --upgrade -e .
 cowrie restart
 ```
 
-### 5.4 Start Wazuh
+Wazuh: follow the [official upgrade guide](https://documentation.wazuh.com/current/deployment-options/docker/upgrading-wazuh-docker.html). Upgrade the manager before the agent, then run `python siem\tests\test_rules.py`.
+
+## Refresh the report
+
 ```powershell
-cd C:\Users\smnam\wazuh-docker\single-node
-docker compose up -d
-```
-Wait 2-3 minutes for all services to initialize before accessing dashboard.
-
-### 5.5 Stop Wazuh
-```powershell
-cd C:\Users\smnam\wazuh-docker\single-node
-docker compose down
-```
-
-### 5.6 Start Filebeat (Analysis Day Only)
-```bash
-sudo systemctl start filebeat
-```
-⚠️ Only run this when ready to begin ingestion. All historical logs will be shipped immediately.
-
-### 5.7 Stop Filebeat
-```bash
-sudo systemctl stop filebeat
-```
-
----
-
-## 6. Activating the Full Pipeline
-
-This procedure starts log ingestion from the honeypot into Wazuh. Run on analysis day only.
-
-**Step 1:** Start Wazuh on Legion
-```powershell
-cd C:\Users\smnam\wazuh-docker\single-node
-docker compose up -d
-```
-
-**Step 2:** Confirm Wazuh is ready
-```powershell
-docker ps
-```
-Wait until all 3 containers show `Up` status.
-
-**Step 3:** SSH into VPS
-```powershell
-ssh -i "C:\Users\smnam\OneDrive\Documents\ssh key\ssh-keys\ssh-keys.key" ubuntu@158.180.54.157 -p 22222
-```
-
-**Step 4:** Verify Tailscale tunnel
-```bash
-ping 100.104.212.88 -c 4
-```
-Expected: 0% packet loss
-
-**Step 5:** Start Filebeat
-```bash
-sudo systemctl start filebeat
-```
-
-**Step 6:** Confirm logs flowing in Wazuh
-Open `https://localhost` → Security Events → confirm new events appearing
-
----
-
-## 7. Incident Response Procedures
-
-### 7.1 Cowrie Has Stopped
-**Symptoms:** `cowrie status` returns not running. Log count not increasing.
-
-**Response:**
-1. Check for errors: `cat /home/cowrie/cowrie/var/log/cowrie/cowrie.log`
-2. Restart Cowrie: `cowrie restart`
-3. Verify restart: `cowrie status`
-4. If still failing: check disk space `df -h`, check RAM `free -m`
-
-**Severity:** Medium — data collection interrupted but no security risk.
-
----
-
-### 7.2 Wazuh Dashboard Not Accessible
-**Symptoms:** `https://localhost` not loading.
-
-**Response:**
-1. Check containers: `docker ps`
-2. If containers stopped: `docker compose up -d`
-3. Wait 3 minutes then retry
-4. If containers running but dashboard unreachable: `docker compose restart`
-
-**Severity:** Low — SIEM offline but honeypot still collecting.
-
----
-
-### 7.3 Tailscale Tunnel Down
-**Symptoms:** Ping to `100.104.212.88` fails. Filebeat not shipping logs.
-
-**Response:**
-1. On VPS: `sudo tailscale up`
-2. Re-authenticate if prompted
-3. Verify: `sudo tailscale status`
-4. Test tunnel: `ping 100.104.212.88 -c 4`
-
-**Severity:** Medium — log shipping interrupted when Filebeat is active.
-
----
-
-### 7.4 Filebeat Not Shipping Logs
-**Symptoms:** Wazuh dashboard shows no new events despite Filebeat running.
-
-**Response:**
-1. Check Filebeat status: `sudo systemctl status filebeat`
-2. Check Filebeat logs: `sudo journalctl -u filebeat -n 50`
-3. Verify Tailscale tunnel is up
-4. Restart Filebeat: `sudo systemctl restart filebeat`
-
-**Severity:** Medium — analysis data not flowing to SIEM.
-
----
-
-## 8. Log Backup Procedure
-
-Before analysis day, back up the raw Cowrie logs:
-
-```bash
-# On VPS — create a compressed backup
-cp /home/cowrie/cowrie/var/log/cowrie/cowrie.json ~/cowrie-backup-$(date +%Y%m%d).json
-gzip ~/cowrie-backup-$(date +%Y%m%d).json
-```
-
-To copy backup to Legion:
-```powershell
-scp -i "C:\Users\smnam\OneDrive\Documents\ssh key\ssh-keys\ssh-keys.key" -P 22222 ubuntu@158.180.54.157:~/cowrie-backup-*.json.gz C:\Users\smnam\Desktop\
-```
-
----
-
-## 9. Maintenance
-
-### 9.1 Update Cowrie
-```bash
-sudo su - cowrie
-cd cowrie
-source cowrie-env/bin/activate
-git pull
-pip install -r requirements.txt
-cowrie restart
-```
-
-### 9.2 Update Wazuh
-```powershell
-cd C:\Users\smnam\wazuh-docker\single-node
-docker compose down
-git pull
-docker compose up -d
-```
-
-### 9.3 Rotate Logs
-Cowrie rotates logs automatically. Manual rotation if needed:
-```bash
-mv var/log/cowrie/cowrie.json var/log/cowrie/cowrie-$(date +%Y%m%d).json
-cowrie restart
+python analysis\report_facts.py -i <log>    # prints every number
+python docs\build_pdf.py                    # rebuilds the PDF
+python -m unittest discover tests           # checks that the documents match the data
 ```

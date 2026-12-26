@@ -15,10 +15,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-try:
-    from parse_logs import read_cowrie_logs
-except ImportError:
-    read_cowrie_logs = None  # type: ignore[misc, assignment]
+from parse_logs import add_input_argument, read_cowrie_logs, run_cli
 
 
 LOGIN_EVENT_IDS = frozenset({
@@ -43,12 +40,8 @@ def extract_password_counts(log_path: Path) -> Counter[str]:
         Counter mapping password strings to attempt counts.
 
     Raises:
-        RuntimeError: If ``parse_logs`` is not importable.
         FileNotFoundError: If ``log_path`` does not exist.
     """
-    if read_cowrie_logs is None:
-        raise RuntimeError("parse_logs module required; run from analysis/ directory")
-
     password_counts: Counter[str] = Counter()
 
     for event in read_cowrie_logs(log_path):
@@ -218,14 +211,14 @@ def print_intelligence_report(
     print("-" * 42)
     for pwd, count in not_in_rockyou_ranked[:top_n]:
         print(f"{_display_password(pwd):<30} {count:>10,}")
-    if not in_rockyou_ranked:
+    if not not_in_rockyou_ranked:
         print("(none)")
 
     print("\n--- Classification Summary ---")
     print(f"Common dictionary (RockYou)     : {match_pct:.1f}% of unique passwords")
     print(f"Custom / targeted (not RockYou) : {custom_pct:.1f}% of unique passwords")
     print()
-    print(f"By attempt volume:")
+    print("By attempt volume:")
     print(f"  Dictionary (RockYou)          : {attempts_in_pct:.1f}% of all attempts")
     print(f"  Custom / targeted               : {attempts_custom_pct:.1f}% of all attempts")
     print("=" * 60)
@@ -239,13 +232,7 @@ def parse_args() -> argparse.Namespace:
             "to assess breach-list reuse."
         ),
     )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        required=True,
-        help="Path to Cowrie JSON log file",
-    )
+    add_input_argument(parser)
     parser.add_argument(
         "--wordlist",
         "-w",
@@ -294,13 +281,10 @@ def main() -> int:
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
     except OSError as exc:
         print(f"Error reading file: {exc}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)

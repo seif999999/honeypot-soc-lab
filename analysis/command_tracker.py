@@ -14,10 +14,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-try:
-    from parse_logs import read_cowrie_logs
-except ImportError:
-    read_cowrie_logs = None  # type: ignore[misc, assignment]
+from parse_logs import add_input_argument, read_cowrie_logs, run_cli
 
 
 COMMAND_EVENT_ID = "cowrie.command.input"
@@ -33,9 +30,6 @@ def extract_commands(log_path: Path) -> tuple[list[str], dict[str, list[str]]]:
     Returns:
         Tuple of (flat command list, session_id → commands mapping).
     """
-    if read_cowrie_logs is None:
-        raise RuntimeError("parse_logs module required; run from analysis/ directory")
-
     commands: list[str] = []
     by_session: dict[str, list[str]] = defaultdict(list)
 
@@ -144,13 +138,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Track and count attacker commands from Cowrie logs.",
     )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        required=True,
-        help="Path to cowrie.json",
-    )
+    add_input_argument(parser)
     parser.add_argument(
         "--top",
         type=int,
@@ -190,4 +178,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_cli(main)
