@@ -1,6 +1,7 @@
 # Honeypot + SOC Lab
 
 [![Tests](https://github.com/seif999999/honeypot-soc-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/seif999999/honeypot-soc-lab/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 I put a fake SSH server on the internet, recorded who attacked it, and traced the traffic back to five automated campaigns.
 
@@ -78,4 +79,4 @@ Only do this on infrastructure you own, and check your cloud provider's terms fi
 **Seif Allah Nazmy**, Computer Science student (Cybersecurity), German International University, Cairo
 [LinkedIn](https://www.linkedin.com/in/seif-allah-nazmy-a80a75241) · [GitHub](https://github.com/seif999999)
 
-For education and research. IP geolocation by [DB-IP](https://db-ip.com). World outline from [Natural Earth](https://www.naturalearthdata.com).
+For education and research. Released under the [MIT License](LICENSE). IP geolocation by [DB-IP](https://db-ip.com). World outline from [Natural Earth](https://www.naturalearthdata.com).
